@@ -46,6 +46,8 @@ echo "== $OUT =="
 grep -a "Build at" "$OUT" | head -1
 echo "-- SD --"
 grep -aE "MsdcDxe|MsdcImplLib|^sd:" "$OUT" | head -60
+echo "-- usb (as the bootloader left it) --"
+grep -a "^usb:" "$OUT" | head -10
 echo "-- kernel --"
 grep -aE "cpus=|processors running|Waiting on|root device|panic\(|HUNG" "$OUT" | head -20
 echo "-- kernel> (driver lines copied while it ran) --"

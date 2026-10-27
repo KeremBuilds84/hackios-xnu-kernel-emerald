@@ -118,6 +118,15 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   (0x10010004) bit 0, 0 while held. Only reads. Logs "buttons: raw TOPSTATUS .., KP_MEM1 .." on changes
   (buttons_raw=N) and "buttons: <key> PRESSED"; the loader taps "buttons:" lines into ramoops.
   Touch confirmed working on the phone 2026-10-25.
+- A USB link like the POCO's (`xl`: kernel and images sent over USB, run after run with no flashing):
+  MT6789's port is a MediaTek MUSB (`mt6789-usb20`, 0x11200000, IRQ SPI 128; FIFO/PIO endpoints,
+  simple to drive polled) behind a T-PHY v2 (0x11f40000, U2 bank +0x300). Clocks: infracfg_ao 0xAC
+  bit 1 (ifrao_ssusb), topckgen CLK_CFG_9 [25:24] usb_sel, apmixed USBPLL 0x3C4..0x3CC. References:
+  drivers/misc/mediatek/usb20 and drivers/phy/mediatek/phy-mtk-tphy.c of the emerald kernel. Plan:
+  (1) the loader reports how LK left the block (done: "usb:" lines); (2) PHY to device mode (force
+  IDDIG/VBUSVALID/AVALID in U2PHYDTM1) and the MUSB soft-connect, enumeration on ep0; (3) bulk
+  IN/OUT behind the same polled interface as Qualcomm's EFI_USB_DEVICE_PROTOCOL, so the loader's
+  fastboot-protocol server and `xl` work unchanged (LK has no `fastboot boot`: the image stays flashed).
 - The red "rdar:450255538" bar at the top of iOS: not found in our sources; look for it in the log.
 - Speed: software rendering (no Mali driver); fbscale=2, fb_filter=0, cpus=7 help; CPU frequency next.
 
