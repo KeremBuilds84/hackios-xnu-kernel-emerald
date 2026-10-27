@@ -111,7 +111,7 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
 
 ## Next
 
-- Keys (written 2026-10-25, NOT yet tested on the phone): `buttons=2` (default with touchscreen=2) in
+- Keys (work on the phone, 2026-10-27: power, volume up, volume down): `buttons=2` (default with touchscreen=2) in
   hakios.buttons.c. From the DT (mt6366.dtsi "mt6366keys", mt6789.dts kp@10010000): power = PMIC PWRKEY,
   TOPSTATUS 0x28 bit 1; volume up = PMIC HOMEKEY, bit 3 (both 0 while held, read through PWRAP 0x10026000
   WACS2: cmd 0x880, vldclr 0x8a4, state 0x8a8 [3:1], data 0x894); volume down = keypad key 0, KP_MEM1
