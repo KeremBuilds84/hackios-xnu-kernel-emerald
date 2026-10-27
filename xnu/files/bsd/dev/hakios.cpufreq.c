@@ -554,6 +554,142 @@ hakios_ddr_quiesce(void)
 	tell("ddr: memory bandwidth vote %u for the loader: %s\n", rest, done ? "done" : "FAILED");
 }
 
+/* ---- emerald (MT6789): how fast each core runs, measured; nothing is written ------------------------ */
+/*
+ * Boot-arg mtk_cpufreq=1 (the default with touchscreen=2): a thread per core runs a chain of dependent
+ * additions -- one a cycle on both the Cortex-A55 and the A76 -- and times it with the system counter,
+ * so additions per microsecond are the core's MHz. All cores at once, a few seconds after start and
+ * again a minute later (with iOS up). No performance counter is touched: whether MediaTek's firmware
+ * lets this kernel at the PMU is not known, and a trapped access would end the run.
+ * mtk_cpufreq=2 adds a read-only dump of the CPU DVFS SRAM ("CSRAM", cpufreq-hybrid in emerald's
+ * device tree: 0x0011bc00, tables at words 4, 76, 148 -- one per cluster): the frequencies the
+ * firmware offers, for the step that asks for more.
+ */
+#define MTK_CSRAM_PHYS          0x0011bc00UL
+#define MTK_CSRAM_SIZE          0x1400UL
+#define MTK_FREQ_THREADS        8
+
+static struct {
+	volatile uint32_t ready, go, done;
+	uint32_t mhz[MTK_FREQ_THREADS];
+	uint32_t core[MTK_FREQ_THREADS];
+} mtk_freq;
+
+static uint32_t
+mtk_add_chain_mhz(void)
+{
+	const uint64_t rounds = 100000;         /* 64 additions each: 6.4 million */
+	uint64_t x = 0, start, nanos;
+
+	start = mach_absolute_time();
+	for (uint64_t i = rounds; i != 0; i--) {
+		__asm__ volatile (".rept 64\n\tadd %0, %0, #1\n\t.endr" : "+r"(x));
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - start, &nanos);
+	return nanos ? (uint32_t)(rounds * 64 * 1000 / nanos) : 0;
+}
+
+static void
+mtk_freq_thread(void *arg, wait_result_t wr __unused)
+{
+	uintptr_t index = (uintptr_t)arg;
+	uint32_t best = 0;
+
+	os_atomic_inc(&mtk_freq.ready, relaxed);
+	while (!os_atomic_load(&mtk_freq.go, acquire)) {
+	}
+	/* the best of five: an interrupt in the middle of one makes it read slow, never fast */
+	for (int i = 0; i < 5; i++) {
+		uint32_t mhz = mtk_add_chain_mhz();
+
+		best = mhz > best ? mhz : best;
+	}
+	mtk_freq.core[index] = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
+	mtk_freq.mhz[index] = best;
+	os_atomic_inc(&mtk_freq.done, release);
+}
+
+static void
+mtk_freq_measure(const char *when, uint32_t threads)
+{
+	char line[200];
+	size_t at;
+
+	memset(&mtk_freq, 0, sizeof(mtk_freq));
+	for (uintptr_t i = 0; i < threads; i++) {
+		thread_t thread;
+
+		if (kernel_thread_start(mtk_freq_thread, (void *)i, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		} else {
+			os_atomic_inc(&mtk_freq.ready, relaxed);
+			os_atomic_inc(&mtk_freq.done, relaxed);
+		}
+	}
+	while (os_atomic_load(&mtk_freq.ready, relaxed) < threads) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	os_atomic_store(&mtk_freq.go, 1, release);
+	while (os_atomic_load(&mtk_freq.done, acquire) < threads) {
+		delay_for_interval(5, NSEC_PER_MSEC);
+	}
+	at = (size_t)snprintf(line, sizeof(line), "cpufreq: %s, MHz by core:", when);
+	for (uint32_t i = 0; i < threads && at < sizeof(line); i++) {
+		at += (size_t)snprintf(line + at, sizeof(line) - at, " %u%s=%u", mtk_freq.core[i],
+		    mtk_freq.core[i] >= 6 ? "(A76)" : "", mtk_freq.mhz[i]);
+	}
+	tell("%s\n", line);
+}
+
+static void
+mtk_csram_dump(void)
+{
+	vm_offset_t csram = ml_io_map(MTK_CSRAM_PHYS, MTK_CSRAM_SIZE);
+
+	tell("cpufreq: CSRAM %#lx, words 0 to 223 (tables at 4, 76, 148):\n", MTK_CSRAM_PHYS);
+	for (uint32_t w = 0; w < 224; w += 8) {
+		const volatile uint32_t *p = (const volatile uint32_t *)(csram + 4 * w);
+
+		tell("cpufreq: csram %3u: %08x %08x %08x %08x %08x %08x %08x %08x\n", w, p[0], p[1], p[2], p[3], p[4], p[5],
+		    p[6], p[7]);
+	}
+}
+
+static void
+mtk_cpufreq_thread(void *arg, wait_result_t wr __unused)
+{
+	uint32_t mode = (uint32_t)(uintptr_t)arg;
+	uint32_t threads = MIN(ml_get_topology_info()->num_cpus, MTK_FREQ_THREADS);
+
+	delay_for_interval(3000, NSEC_PER_MSEC);
+	mtk_freq_measure("3 s after start", threads);
+	if (mode >= 2) {
+		mtk_csram_dump();
+	}
+	delay_for_interval(60000, NSEC_PER_MSEC);
+	mtk_freq_measure("a minute later", threads);
+}
+
+static bool
+mtk_cpufreq_start(void)
+{
+	uint32_t touch_screen = 0, mode = 0;
+	thread_t thread;
+
+	PE_parse_boot_argn("touchscreen", &touch_screen, sizeof(touch_screen));
+	if (!PE_parse_boot_argn("mtk_cpufreq", &mode, sizeof(mode))) {
+		mode = touch_screen == 2 ? 1 : 0;
+	}
+	if (touch_screen != 2 && mode == 0) {
+		return false;
+	}
+	/* emerald: none of the Qualcomm registers below exists here */
+	if (mode != 0 && kernel_thread_start(mtk_cpufreq_thread, (void *)(uintptr_t)mode, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+	return true;
+}
+
 void
 hakios_cpufreq_init(void)
 {
@@ -561,6 +697,9 @@ hakios_cpufreq_init(void)
 	uint32_t enabled = 0, cores[EPSS_DOMAINS] = { 0 }, before, here;
 
 	load_start();
+	if (mtk_cpufreq_start()) {
+		return;
+	}
 	enabled = 2;
 	PE_parse_boot_argn("ddr", &enabled, sizeof(enabled));
 	if (enabled == 1) {
