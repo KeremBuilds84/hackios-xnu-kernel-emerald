@@ -102,6 +102,29 @@ The main kernel arguments (the full list is in `docs/ru/notes.md`):
 | `modem_step=N` | the modem step by step, for debugging (`docs/cellular.md`) |
 | `var_store=1 ufs_write=1` | keep `/private/var` across reboots |
 
+### On the Redmi Note 13 Pro 4G (emerald)
+
+The steps above are the POCO's. emerald has no USB link from the loader yet (`xl` needs Qualcomm's
+USB controller), so a run is one boot image flashed to `boot` -- loader, kernel and arguments together --
+and iOS is read off the microSD card (`\hackios\system.apfs`, `root.apfs`). Its arguments are its own:
+`cpus=8` and `cpufreq=1` above do not apply (core 0 stays with the loader, so at most `cpus=7`; the
+POCO's clock registers do not exist there). Details: `devices/emerald/README.md`.
+
+```sh
+devices/emerald/uefi/apply.sh                   # its UEFI into Mu-Silicium, then build it (DEBUG)
+make kernel                                     # with LC_ALL=C on a non-English locale
+SKIP=kernel devices/emerald/build.sh            # out/emerald-boot.img
+adb reboot bootloader; fastboot flash boot out/emerald-boot.img; fastboot reboot
+devices/emerald/log.sh                          # afterwards, in fastboot: stock boot back, the log saved
+```
+
+| Argument (emerald) | What it does |
+|---|---|
+| `cpus=7 bootcpu=7` | seven cores, the kernel starting on an A76 |
+| `touchscreen=2` | the FocalTech touch screen on MediaTek SPI, and the power and volume keys |
+| `fbscale=2 fb_filter=0` | a lighter software framebuffer (no GPU driver yet) |
+| `mtk_cpufreq=1` / `=2` | each core's clock measured (default) / and the DVFS table dumped |
+
 ## Building from source
 
 The kernel (Linux: theos with its cctools and `iPhoneOS16.5.sdk`; macOS: Xcode or cctools, the SDK
