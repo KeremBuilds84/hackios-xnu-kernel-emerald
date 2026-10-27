@@ -15,7 +15,9 @@
 /* ------------------------------------------------------------------------ */
 /* Fixed conventions shared with the boot shim, the packer and the kernel   */
 
-#define PAYLOAD_BASE        0xF0000000ULL
+#define PAYLOAD_BASE_DEFAULT 0xF0000000ULL      /* redwood, QEMU; a device can set its own (struct platform) */
+static uint64_t payload_base = PAYLOAD_BASE_DEFAULT;    /* = the profile's PAYLOAD_BASE, the shim's copy target */
+#define PAYLOAD_BASE        payload_base
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };
@@ -169,6 +171,35 @@ str_eq(const char *a, const char *b)
  */
 static int screen_quiet;
 
+/*
+ * The ramoops console zone (struct persistent_ram_buffer: u32 "DBGC", u32 start, u32 size, data), for a
+ * device whose log has no partition to go to. Every character is cleaned to RAM at once: the run can end
+ * in a reset at any moment, and a reset does not write caches back.
+ */
+static volatile uint32_t *ramoops_hdr;
+static uint8_t *ramoops_data;
+static uint32_t ramoops_max;
+
+static void
+ramoops_clean(uint64_t address)
+{
+	__asm__ volatile ("dc cvac, %0\n dsb sy" :: "r" (address & ~63ULL) : "memory");
+}
+
+static void
+ramoops_put(char c)
+{
+	uint32_t n;
+
+	if (ramoops_hdr == NULL || (n = ramoops_hdr[2]) >= ramoops_max) {
+		return;
+	}
+	ramoops_data[n] = (uint8_t)c;
+	ramoops_hdr[1] = ramoops_hdr[2] = n + 1;
+	ramoops_clean((uint64_t)(uintptr_t)&ramoops_data[n]);
+	ramoops_clean((uint64_t)(uintptr_t)ramoops_hdr);
+}
+
 static void
 put_char(char c)
 {
@@ -177,6 +208,7 @@ put_char(char c)
 	if (log_len < sizeof(log_buf) - 1) {
 		log_buf[log_len++] = c;
 	}
+	ramoops_put(c);
 	if (ST->con_out != NULL && !screen_quiet) {
 		if (c == '\n') {
 			w[0] = '\r', w[1] = '\n';
@@ -524,6 +556,14 @@ struct platform {
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
+	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
+	uint64_t ramoops, ramoops_size;  /* Linux's ramoops console zone: the log goes there too (no logdump), 0: none */
+	uint64_t payload_base;           /* where the boot shim put the "XNUP" container; 0: PAYLOAD_BASE_DEFAULT */
+	uint64_t silence_seconds;        /* a kernel silent this long is hung; 0: 50 */
+	uint64_t mtk_wdt;                /* MediaTek TOPRGU watchdog: reported, and fed while the kernel runs; 0: none */
+	uint64_t log_store, log_store_size;     /* MediaTek preloader/LK log in RAM: why the last boot ended */
+	uint64_t mtk_ovl[2];             /* MediaTek display overlay engines: per-pixel alpha switched off, 0: none */
+	uint64_t mtk_msdc_sd;            /* MediaTek MSDC of the microSD slot (clock / sample edge tuned here), 0: none */
 };
 
 static const struct platform platform_qemu_virt = {
@@ -549,6 +589,46 @@ static const struct platform platform_redwood = {
 	 * (XNU's machine_routines.c, ml_choose_slow_core_partners()).
 	 */
 	.small_cores = 0x0f,
+	.fb_base = 0xE1000000,
+};
+
+static const struct platform platform_emerald = {
+	/*
+	 * Redmi Note 13 Pro 4G, MediaTek Helio G99 (MT6789). The peripherals start at the GIC
+	 * (0x0C000000) and end below DRAM (0x40000000); 0x20000000 covers GIC, MCUSYS, INFRA and the
+	 * APB devices. GIC-600 as in Mu-Silicium's MT6789Pkg. PSCI through SMC to MTK's ATF.
+	 */
+	.name = "emerald", .io_base = 0x0C000000, .io_size = 0x14000000,
+	.gic_dist = 0x0C000000, .gic_redist = 0x0C040000, .uart = 0, .log_other_cpu = 1,
+	/* DynamIQ: MPIDR 0x000..0x700, cores 0-5 Cortex-A55 (2.0 GHz), 6-7 Cortex-A76 (2.2 GHz) */
+	.cores = 8, .core_shift = 8,
+	.small_cores = 0x3f,
+	.fb_base = 0xFE0D0000,  /* LK videolfb fb_base = "Display Reserved" in emeraldPkg */
+	/* cmdline ramoops.mem_address=0x48090000: dmesg zones, then the console zone; read back on Android as
+	 * /sys/fs/pstore/console-ramoops-0 */
+	.ramoops = 0x4811F000, .ramoops_size = 0x40000,
+	/* = PAYLOAD_BASE in common/devices/emerald.conf and XNU_PAYLOAD_BASE in emeraldPkg's .dsc */
+	.payload_base = 0x58000000,
+	/* something resets the phone some 30 s into a hung run: say so before that */
+	.silence_seconds = 12,
+	/* something resets the phone at a varying time into a run: TOPRGU is the first suspect */
+	.mtk_wdt = 0x10007000,
+	/* mblock-7-log_store: the preloader and LK of this boot write there, with the last reset's reason */
+	.log_store = 0x7FFBF000, .log_store_size = 0x40000,
+	/* disp_ovl0, disp_ovl0_2l: if LK's framebuffer layer blends by per-pixel alpha, all that XNU draws
+	 * (alpha byte 0) is transparent -- a black screen with nothing on it */
+	.mtk_ovl = { 0x14005000, 0x14006000 },
+	.mtk_msdc_sd = 0x11240000,
+};
+
+/*
+ * The devices the loader knows, told apart by the framebuffer base their UEFI reports. A port to another
+ * device adds its description here (devices/emerald/README.md is a worked example of where each value
+ * comes from); a display that matches none is QEMU's ramfb.
+ */
+static const struct platform *const platforms[] = {
+	&platform_redwood,
+	&platform_emerald,
 };
 
 /* ------------------------------------------------------------------------ */
@@ -751,12 +831,17 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 #define PSCI_NOT_SUPPORTED (-1)
 
 /* each alone in a cache line: one core reads them with its caches off */
-static struct {
+struct {
 	uint64_t entry, boot_args;
-} other_cpu_start __attribute__((aligned(64)));
+} other_cpu_start __attribute__((aligned(64)));   /* (not static: other_cpu_entry finds it by name) */
 volatile uint64_t other_cpu_stage __attribute__((aligned(64)));  /* 1: that core has reached other_cpu_entry */
 volatile uint64_t other_cpu_done __attribute__((aligned(64)));   /* 1: the kernel is back (other_cpu_return_stub) */
 uint64_t psci_by_hvc __attribute__((aligned(64)));
+/* what the core found in x0 on arrival: PSCI's context_id should be &other_cpu_start, but a hypervisor
+ * in between (MediaTek's GenieZone) need not pass it on -- the core does not rely on it (see below) */
+volatile uint64_t other_cpu_x0 __attribute__((aligned(64)));
+/* that core's GIC CPU interface as it found it: ICC_SRE_EL1, ICC_CTLR_EL1 (before EOImode is cleared) */
+volatile uint64_t other_cpu_gic[2] __attribute__((aligned(64)));
 void other_cpu_entry(void);
 void other_cpu_return_stub(void);
 
@@ -782,10 +867,33 @@ __asm__ (
         "  bic x9, x9, #0x1000\n"
         "  msr sctlr_el1, x9\n"
         "  isb\n"
+        "  adrp x9, other_cpu_x0\n"
+        "  add  x9, x9, :lo12:other_cpu_x0\n"
+        "  str x0, [x9]\n"
+        /*
+         * The GIC CPU interface: system registers on (the kernel does that too, later), and
+         * EOImode 0 -- XNU ends an interrupt with ICC_EOIR1 alone and never writes ICC_DIR, so with
+         * EOImode 1 (what a firmware that ran Linux under a hypervisor leaves) every interrupt it
+         * takes stays active and its timer fires once. The kernel never touches ICC_CTLR_EL1.
+         */
+        "  mrs x9, icc_sre_el1\n"
+        "  orr x10, x9, #1\n"
+        "  msr icc_sre_el1, x10\n"
+        "  isb\n"
+        "  mrs x10, icc_ctlr_el1\n"
+        "  adrp x11, other_cpu_gic\n"
+        "  add  x11, x11, :lo12:other_cpu_gic\n"
+        "  stp x9, x10, [x11]\n"
+        "  bic x10, x10, #2\n"
+        "  msr icc_ctlr_el1, x10\n"
+        "  isb\n"
         "  adrp x9, other_cpu_stage\n"
         "  add  x9, x9, :lo12:other_cpu_stage\n"
         "  mov x10, #1\n"
         "  str x10, [x9]\n"
+        /* the entry and its argument from where they are, not through x0 (PC-relative: MMU off, VA = PA) */
+        "  adrp x0, other_cpu_start\n"
+        "  add  x0, x0, :lo12:other_cpu_start\n"
         "  ldp x9, x10, [x0]\n"
         "  mov x0, x10\n"
         "  br x9\n"
@@ -849,6 +957,7 @@ __asm__ (
 static uint64_t smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2);
 static uint64_t smc_x3;
 static const struct platform *PLAT;
+static void mtk_wdt_feed(void);
 static void clean_dcache(uint64_t start, uint64_t end);
 static void flush_dcache(uint64_t start, uint64_t end);
 
@@ -933,7 +1042,8 @@ static uint64_t sound_len;
 #define OTHER_CPU_NOT_STARTED   1000    /* run_on_other_cpu(): the firmware said yes but the core never arrived */
 #define OTHER_CPU_HUNG          1001    /* ... the kernel stopped giving signs of life */
 #define START_SECONDS           5
-#define SILENCE_SECONDS         50
+#define SILENCE_SECONDS         silence_seconds
+static uint64_t silence_seconds = 50;  /* a platform may want a hung kernel noticed sooner */
 #define NOTE_SECONDS            24      /* how long the kernel's progress is written down as it happens */
 
 static void wdt_pet(void);
@@ -966,16 +1076,47 @@ reverse(char *p, uint64_t n)
 }
 
 /*
+ * The live block's pointers are the kernel's virtual addresses -- but only once the kernel has come
+ * far enough: before that (and on a kernel that stopped early) they can be anything, and following
+ * one took this loader down (emerald: a write fault at the bare pa-va slide). Every pointer is
+ * checked against the kernel's own extent before it is used.
+ */
+static uint64_t live_va_lo, live_va_hi;   /* the kernel's extent, set by run_kernel */
+
+static int
+live_usable(const struct kernel_live *live)
+{
+	if (live == NULL) {
+		return 0;
+	}
+	flush_dcache((uint64_t)(uintptr_t)live, (uint64_t)(uintptr_t)live + sizeof(*live));
+	if (live->magic != KERNEL_LIVE_MAGIC) {
+		return 0;
+	}
+	const uint64_t p[4] = { live->log, live->log_len, live->log_ring_at, live->log_wrapped };
+	for (int i = 0; i < 4; i++) {
+		if (p[i] < live_va_lo || p[i] >= live_va_hi) {
+			return 0;
+		}
+	}
+	return live->log + live->log_head + live->log_ring <= live_va_hi;
+}
+
+/*
  * The log of a kernel that did not come back to hand it over: put its two parts in order
  * (the ring's oldest character first) and say where it is and how long.
  */
 static void
 log_of_hung_kernel(const struct kernel_live *live, uint64_t slide)
 {
-	char *log = (char *)(live->log + slide);
+	char *log;
 	uint32_t len, ring_at;
 
 	loader_ctx[CTX_LOG_PA] = loader_ctx[CTX_LOG_LEN] = 0;
+	if (!live_usable(live)) {
+		return;
+	}
+	log = (char *)(live->log + slide);
 	len = *(volatile uint32_t *)(live->log_len + slide);
 	ring_at = *(volatile uint32_t *)(live->log_ring_at + slide);
 	if (*(volatile uint8_t *)(live->log_wrapped + slide) && ring_at < live->log_ring) {
@@ -1000,6 +1141,11 @@ static void
 compose_live_log(const struct kernel_live *live, uint64_t slide)
 {
 	static const char sep[] = "\n== KERNEL LOG (the kernel is still running) ==\n";
+
+	if (!live_usable(live)) {
+		compose_logs(NULL, 0);
+		return;
+	}
 	const char *log = (const char *)(live->log + slide);
 	uint32_t len = *(volatile uint32_t *)(live->log_len + slide);
 	uint32_t ring_at = *(volatile uint32_t *)(live->log_ring_at + slide);
@@ -2197,6 +2343,11 @@ note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t se
 		print("%d s\n", seconds);
 		return;
 	}
+	if (!live_usable(live)) {
+		print("%d s: the kernel's live block is not set up yet (log pointer %x, heartbeat %d)\n", seconds, live->log,
+		    live->heartbeat);
+		return;
+	}
 	log = (const char *)(live->log + slide);
 	/* its first words are written with the caches off: look at memory */
 	flush_dcache(live->log_len + slide, live->log_len + slide + 4);
@@ -2211,6 +2362,81 @@ note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t se
 		put_char(log[i] >= 0x20 && log[i] < 0x7f ? log[i] : log[i] == '\n' ? '\n' : '.');
 	}
 	print("\n");
+}
+
+/*
+ * While the kernel runs: copy the lines of its log that say what a driver under test saw into our
+ * log (on emerald that is ramoops, which survives a forced reset) as soon as they are written. The
+ * kernel's log keeps the start of the boot and then a ring that iOS fills in seconds, and its whole
+ * log reaches us only if it comes back -- not after Power + Volume down.
+ */
+static const char *const tap_words[] = { "focaltech:", "touch:", "goodix:", "buttons:", "rdar", "panic", "sample type 1 ", "sample type 3 " };
+
+static void
+tap_kernel_log(const struct kernel_live *live, uint64_t slide)
+{
+	static uint32_t seen;                   /* offset in [0, head + ring) up to which we have looked */
+	static char line[240];
+	static uint32_t line_len;
+	static uint64_t last;
+	uint64_t now = READ_SYSREG(CNTVCT_EL0);
+	const char *log;
+	uint32_t len, ring_at, cur, head, ring;
+	int wrapped;
+
+	if (live == NULL || now - last < READ_SYSREG(CNTFRQ_EL0) / 50 || !live_usable(live)) {
+		return;
+	}
+	last = now;
+	log = (const char *)(live->log + slide);
+	head = (uint32_t)live->log_head;
+	ring = (uint32_t)live->log_ring;
+	flush_dcache(live->log_len + slide, live->log_len + slide + 4);
+	flush_dcache(live->log_ring_at + slide, live->log_ring_at + slide + 4);
+	flush_dcache(live->log_wrapped + slide, live->log_wrapped + slide + 1);
+	len = *(volatile uint32_t *)(live->log_len + slide);
+	ring_at = *(volatile uint32_t *)(live->log_ring_at + slide);
+	wrapped = *(volatile uint8_t *)(live->log_wrapped + slide);
+	if (ring == 0) {
+		return;
+	}
+	/* as compose_live_log() reads it: a ring position past the ring means "not going round yet" */
+	cur = wrapped && ring_at < ring ? head + ring_at : (len <= head + ring ? len : head + ring);
+	for (int pass = 0; pass < 2 && seen != cur; pass++) {
+		/* to the end of the buffer first when the writer has gone round the ring past us */
+		uint32_t end = cur >= seen ? cur : head + ring;
+
+		flush_dcache((uint64_t)(uintptr_t)log + seen, (uint64_t)(uintptr_t)log + end);
+		for (uint32_t i = seen; i < end; i++) {
+			char c = log[i];
+
+			if (c != '\n' && line_len < sizeof(line) - 1) {
+				line[line_len++] = c >= 0x20 && c < 0x7f ? c : '.';
+				continue;
+			}
+			if (c == '\n') {
+				line[line_len] = 0;
+				for (unsigned w = 0; w < sizeof(tap_words) / sizeof(tap_words[0]); w++) {
+					const char *k = tap_words[w];
+
+					for (uint32_t j = 0; line[j]; j++) {
+						uint32_t m = 0;
+
+						while (k[m] && line[j + m] == k[m]) {
+							m++;
+						}
+						if (!k[m]) {
+							print("kernel> %s\n", line);
+							w = 99;
+							break;
+						}
+					}
+				}
+				line_len = 0;
+			}
+		}
+		seen = end >= head + ring ? head : end;
+	}
 }
 
 /* A call of the firmware's power interface, the way this platform makes them. */
@@ -2263,6 +2489,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_start, (uint64_t)(uintptr_t)&other_cpu_start + sizeof(other_cpu_start));
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_stage, (uint64_t)(uintptr_t)&other_cpu_stage + 8);
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
+	other_cpu_x0 = 0;
+	other_cpu_gic[0] = other_cpu_gic[1] = ~0ULL;
+	clean_dcache((uint64_t)(uintptr_t)other_cpu_gic, (uint64_t)(uintptr_t)other_cpu_gic + 16);
+	clean_dcache((uint64_t)(uintptr_t)&other_cpu_x0, (uint64_t)(uintptr_t)&other_cpu_x0 + 8);
 	clean_dcache((uint64_t)(uintptr_t)&psci_by_hvc, (uint64_t)(uintptr_t)&psci_by_hvc + 8);
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_entry + 0x1000);
 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
@@ -2304,6 +2534,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			group1 = READ_SYSREG(S3_0_C12_C12_7);          /* ICC_IGRPEN1_EL1 */
 			__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
 		}
+		if (arrived && PLAT->ramoops != 0) {
+			/* from the start: the touch driver's first lines are long gone from the ring at 24 s */
+			tap_kernel_log(live, slide);
+		}
 		/* both are written by a core with its caches off: look at memory, not at our copy */
 		flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
 		if (other_cpu_done) {
@@ -2314,6 +2548,15 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		if (!arrived) {
 			flush_dcache((uint64_t)(uintptr_t)&other_cpu_stage, (uint64_t)(uintptr_t)&other_cpu_stage + 8);
 			arrived = other_cpu_stage != 0;
+			if (arrived) {
+				flush_dcache((uint64_t)(uintptr_t)&other_cpu_x0, (uint64_t)(uintptr_t)&other_cpu_x0 + 8);
+				print("core %x arrived; it found x0=%x (PSCI context, expected %x)\n", mpidr, other_cpu_x0,
+				    (uint64_t)(uintptr_t)&other_cpu_start);
+				flush_dcache((uint64_t)(uintptr_t)other_cpu_gic, (uint64_t)(uintptr_t)other_cpu_gic + 16);
+				print("core %x: ICC_SRE_EL1 %x, ICC_CTLR_EL1 %x (EOImode %d, now set to 0); this core's ICC_CTLR_EL1 %x\n",
+				    mpidr, other_cpu_gic[0], other_cpu_gic[1], (other_cpu_gic[1] >> 1) & 1,
+				    READ_SYSREG(S3_0_C12_C12_4));
+			}
 			if (!arrived && seconds_since(started) >= START_SECONDS) {
 				status = OTHER_CPU_NOT_STARTED;
 			}
@@ -2323,6 +2566,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		 * the kernel does it too, but whether that counts from another core is not known.
 		 * After that a kernel that neither returns nor hangs visibly meets the watchdog.
 		 */
+		mtk_wdt_feed();                 /* (MediaTek: TOPRGU, whoever armed it; nothing if it is off) */
 		if (wdt_armed && seconds_since(last_pet) >= 5 && seconds_since(started) < budget + 60) {
 			wdt_pet();
 			last_pet = READ_SYSREG(CNTVCT_EL0);
@@ -2492,6 +2736,7 @@ struct payload_info {
 	uint64_t forced_base;
 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
 	int usb_mode;
+	int sweep;                      /* run the kernel once per checkpoint, in boot order (no USB link) */
 };
 
 static uint64_t
@@ -2544,6 +2789,8 @@ parse_payload(struct payload_info *pi, int verbose)
 			pi->checkpoint = parse_number(text, 10);  /* where the kernel should stop and come back */
 		} else if (str_eq(e->name, "usb")) {
 			pi->usb_mode = 1;                         /* stay in the loader and take commands over USB */
+		} else if (str_eq(e->name, "sweep")) {
+			pi->sweep = 1;                            /* see checkpoint_sweep() */
 		}
 		p += sizeof(*e) + ((e->size + 15) & ~15u);
 	}
@@ -2718,7 +2965,732 @@ choose_window(const struct payload_info *pi)
  * back (panic, checkpoint, early exception); the combined log is staged and
  * written to the log partition. Returns 0 if the kernel could not be started.
  */
+/*
+ * A kernel that hung without a word to the loader's log (on a phone without a UART nothing reaches it
+ * before the console) still keeps its own records: the message buffer every printf() goes to, the
+ * debug/panic buffer, and how far its startup has come. Found by name in its symbol table.
+ */
+struct nlist_64 { uint32_t n_strx; uint8_t n_type, n_sect; uint16_t n_desc; uint64_t n_value; };
+#define LC_SYMTAB 0x2
+
+static uint64_t
+kernel_symbol(const struct mach_header_64 *mh, const uint8_t *file, const char *name)
+{
+	const struct load_command *lc = (const struct load_command *)(mh + 1);
+
+	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SYMTAB) {
+			continue;
+		}
+		const uint32_t *st = (const uint32_t *)lc;          /* cmd, cmdsize, symoff, nsyms, stroff, strsize */
+		const struct nlist_64 *sym = (const struct nlist_64 *)(file + st[2]);
+		const char *strs = (const char *)(file + st[4]);
+
+		for (uint32_t k = 0; k < st[3]; k++) {
+			if (sym[k].n_strx < st[5] && str_eq(strs + sym[k].n_strx, name)) {
+				return sym[k].n_value;
+			}
+		}
+	}
+	return 0;
+}
+
+/* the loader's address of a kernel virtual address inside the kernel image (statics), or NULL */
+static void *
+kernel_static(uint64_t va, uint64_t len, uint64_t slide)
+{
+	if (va < live_va_lo || va + len > live_va_hi || len > live_va_hi - live_va_lo) {
+		return NULL;
+	}
+	flush_dcache(va + slide, va + slide + len);
+	return (void *)(uintptr_t)(va + slide);
+}
+
+static void
+put_printable(const char *p, uint64_t n)
+{
+	for (uint64_t i = 0; i < n; i++) {
+		char c = p[i];
+
+		if (c == 0) {
+			continue;
+		}
+		put_char(c == '\n' || (c >= 0x20 && c < 0x7f) ? c : '.');
+	}
+}
+
+static void
+kernel_state_report(const struct mach_header_64 *mh, const uint8_t *file, uint64_t slide)
+{
+	static const char *const phases[] = {
+		"NONE", "TUNABLES", "TIMEOUTS", "LOCKS", "KPRINTF", "PMAP_STEAL", "KMEM", "ZALLOC", "KTRACE", "PERCPU",
+		"EVENT", "CODESIGNING", "OSLOG", "MACH_IPC", "THREAD_CALL", "SYSCTL", "EARLY_BOOT",
+	};
+	uint64_t va;
+	const uint32_t *phase;
+
+	print("== the kernel's own records ==\n");
+	va = kernel_symbol(mh, file, "_startup_phase");
+	if ((phase = kernel_static(va, 4, slide)) != NULL) {
+		print("startup_phase = %d (%s)\n", (uint64_t)*phase,
+		    *phase < sizeof(phases) / sizeof(phases[0]) ? phases[*phase] : *phase == 0xffffffffu ? "LOCKDOWN" : "?");
+	}
+
+	/* struct msgbuf { int magic, size, bufx, bufr; char *bufc; } -- every printf() */
+	const uint64_t *msgbufp = kernel_static(kernel_symbol(mh, file, "_msgbufp"), 8, slide);
+	const int32_t *mb = msgbufp != NULL ? kernel_static(*msgbufp, 24, slide) : NULL;
+	if (mb == NULL) {
+		print("msgbuf: not where it can be read (msgbufp %x)\n", msgbufp != NULL ? *msgbufp : 0);
+	} else if (mb[0] != 0x063061 || mb[1] <= 0 || mb[1] > (1 << 20) || mb[2] < 0 || mb[2] >= mb[1]) {
+		print("msgbuf: magic %x size %d write %d: not usable\n", (uint64_t)(uint32_t)mb[0], (uint64_t)mb[1],
+		    (uint64_t)mb[2]);
+	} else {
+		const char *buf = kernel_static(*(const uint64_t *)(mb + 4), (uint64_t)mb[1], slide);
+		uint64_t size = (uint64_t)mb[1], x = (uint64_t)mb[2], want = 24 * 1024;
+
+		print("msgbuf: %d bytes, write index %d; the last of it:\n", size, x);
+		if (buf != NULL) {
+			/* the ring in order, oldest first, only the last `want` bytes */
+			uint64_t tail = size - x;           /* bytes from x to the end: the older part */
+			if (x >= want) {
+				put_printable(buf + x - want, want);
+			} else {
+				uint64_t from_old = want - x < tail ? want - x : tail;
+				put_printable(buf + size - from_old, from_old);
+				put_printable(buf, x);
+			}
+			print("\n");
+		}
+	}
+
+	/* the debug buffer: where a panic writes before (and whether or not) a console shows it */
+	const uint64_t *base = kernel_static(kernel_symbol(mh, file, "_debug_buf_base"), 8, slide);
+	const uint64_t *ptr = kernel_static(kernel_symbol(mh, file, "_debug_buf_ptr"), 8, slide);
+	if (base != NULL && ptr != NULL && *ptr > *base && *ptr - *base < (1 << 20)) {
+		uint64_t n = *ptr - *base, from = n > 16 * 1024 ? n - 16 * 1024 : 0;
+		const char *db = kernel_static(*base, n, slide);
+
+		print("debug buffer: %d bytes%s\n", n, db != NULL ? "; the last of it:" : " (not in the image: unreadable)");
+		if (db != NULL) {
+			put_printable(db + from, n - from);
+			print("\n");
+		}
+	} else {
+		print("debug buffer: empty (no panic text)\n");
+	}
+	print("== end of the kernel's records ==\n");
+}
+
+/*
+ * MediaTek: the top reset generator's watchdog (Linux drivers/watchdog/mtk_wdt.c) and the boot log
+ * that the preloader and LK keep in RAM. Something resets emerald a varying time into a run; this is
+ * where to see whether it is this watchdog, and why the previous boot ended.
+ */
+#define MTK_WDT_MODE      0x00
+#define MTK_WDT_LENGTH    0x04
+#define MTK_WDT_RESTART   0x08
+#define MTK_WDT_STATUS    0x0c
+#define MTK_WDT_NONRST    0x20
+#define MTK_WDT_NONRST2   0x24
+#define MTK_WDT_RESTART_KEY 0x1971u
+
+static uint32_t
+mtk_wdt_read(uint32_t off)
+{
+	return *(volatile uint32_t *)(uintptr_t)(PLAT->mtk_wdt + off);
+}
+
+static void
+mtk_wdt_feed(void)
+{
+	if (PLAT != NULL && PLAT->mtk_wdt != 0) {
+		*(volatile uint32_t *)(uintptr_t)(PLAT->mtk_wdt + MTK_WDT_RESTART) = MTK_WDT_RESTART_KEY;
+	}
+}
+
+static int
+line_has(const char *line, uint64_t n, const char *word)
+{
+	for (uint64_t i = 0; i < n; i++) {
+		uint64_t k = 0;
+
+		while (word[k] != 0 && i + k < n && (line[i + k] | 0x20) == (word[k] | 0x20)) {
+			k++;
+		}
+		if (word[k] == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+mtk_reset_report(void)
+{
+	static const char *const words[] = { "wdt", "rst", "reset", "reason", "exp_type", "boot mode", "kedump", "thermal" };
+	unsigned shown = 0;
+
+	if (PLAT->mtk_wdt != 0) {
+		print("mtk wdt: MODE %x LENGTH %x STATUS %x NONRST %x %x\n", (uint64_t)mtk_wdt_read(MTK_WDT_MODE),
+		    (uint64_t)mtk_wdt_read(MTK_WDT_LENGTH), (uint64_t)mtk_wdt_read(MTK_WDT_STATUS),
+		    (uint64_t)mtk_wdt_read(MTK_WDT_NONRST), (uint64_t)mtk_wdt_read(MTK_WDT_NONRST2));
+	}
+	if (PLAT->log_store == 0) {
+		return;
+	}
+	/* the lines of this boot's preloader/LK log that speak of resets */
+	const char *p = (const char *)(uintptr_t)PLAT->log_store, *end = p + PLAT->log_store_size;
+	print("== preloader/LK log of this boot: what it says about the last reset ==\n");
+	while (p < end && shown < 40) {
+		const char *e = p;
+
+		while (e < end && *e != '\n' && *e != 0) {
+			e++;
+		}
+		uint64_t n = (uint64_t)(e - p);
+		int printable = n >= 6;
+
+		for (uint64_t i = 0; i < n && printable; i++) {
+			printable = (p[i] >= 0x20 && p[i] < 0x7f) || p[i] == '\t' || p[i] == '\r';
+		}
+		if (printable && n < 200) {
+			for (unsigned w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
+				if (line_has(p, n, words[w])) {
+					for (uint64_t i = 0; i < n; i++) {
+						if (p[i] != '\r') {
+							put_char(p[i]);
+						}
+					}
+					put_char('\n');
+					shown++;
+					break;
+				}
+			}
+		}
+		p = e + 1;
+	}
+	print("== end of the preloader/LK lines ==\n");
+}
+
+/*
+ * MediaTek display: the overlay engine (OVL, Linux mediatek_v2/mtk_disp_ovl.c) that puts LK's
+ * framebuffer on the panel. LK fills it with 0xff000000 -- alpha in the top byte -- and if a layer
+ * has per-pixel alpha on (L_CON.AEN, bit 8), pixels with alpha 0 are transparent: everything XNU
+ * draws is. Each enabled layer is reported and made opaque (AEN off, constant alpha 0xff).
+ */
+#define OVL_EN          0x000c
+#define OVL_SRC_CON     0x002c
+#define OVL_L_CON(n)    (0x0030 + 0x20 * (n))
+#define OVL_L_SIZE(n)   (0x0038 + 0x20 * (n))
+#define OVL_L_PITCH(n)  (0x0044 + 0x20 * (n))
+#define OVL_L_ADDR(n)   (0x0f40 + 0x20 * (n))
+#define OVL_CON_AEN     (1u << 8)
+
+static void
+mtk_display_opaque(void)
+{
+	if (PLAT == NULL || PLAT->mtk_ovl[0] == 0) {
+		return;
+	}
+	if (SCREEN.base != 0) {
+		print("fb: first pixels %x %x (alpha is the top byte)\n", (uint64_t)((volatile uint32_t *)SCREEN.base)[0],
+		    (uint64_t)((volatile uint32_t *)SCREEN.base)[SCREEN.stride / 4 * (SCREEN.height / 2) + SCREEN.width / 2]);
+	}
+	for (int o = 0; o < 2; o++) {
+		volatile uint32_t *ovl = (volatile uint32_t *)(uintptr_t)PLAT->mtk_ovl[o];
+
+		if (ovl == NULL) {
+			continue;
+		}
+		uint32_t src = ovl[OVL_SRC_CON / 4];
+		print("ovl %x: EN %x SRC_CON %x\n", PLAT->mtk_ovl[o], (uint64_t)ovl[OVL_EN / 4], (uint64_t)src);
+		for (int n = 0; n < 4; n++) {
+			if (!(src & (1u << n))) {
+				continue;
+			}
+			uint32_t con = ovl[OVL_L_CON(n) / 4];
+			print("  layer %d: CON %x (AEN %d, alpha %x, format %d) ADDR %x SIZE %x PITCH %x\n", n, (uint64_t)con,
+			    (uint64_t)((con >> 8) & 1), (uint64_t)(con & 0xff), (uint64_t)((con >> 12) & 0xf),
+			    (uint64_t)ovl[OVL_L_ADDR(n) / 4], (uint64_t)ovl[OVL_L_SIZE(n) / 4], (uint64_t)ovl[OVL_L_PITCH(n) / 4]);
+			uint32_t addr = ovl[OVL_L_ADDR(n) / 4];
+
+			if (addr != (uint32_t)SCREEN.base) {
+				/*
+				 * LK's own buffer (0xfeac6000, 1080 wide), blended over ours: with per-pixel alpha
+				 * it was see-through, made opaque it hides everything. Not ours: switch the layer off.
+				 */
+				volatile uint32_t *px = (volatile uint32_t *)(uintptr_t)addr;
+
+				print("  layer %d is not our framebuffer (pixels %x %x): switched off\n", n, (uint64_t)px[0],
+				    (uint64_t)px[1080 * 1200 + 540]);
+				ovl[OVL_SRC_CON / 4] &= ~(1u << n);
+				continue;
+			}
+			if (con & OVL_CON_AEN) {
+				/* XNU draws with alpha 0: with per-pixel alpha on, its whole screen is transparent (black) */
+				ovl[OVL_L_CON(n) / 4] = (con & ~OVL_CON_AEN) | 0xff;
+				print("  layer %d: per-pixel alpha switched off -> CON %x\n", n, (uint64_t)ovl[OVL_L_CON(n) / 4]);
+			}
+		}
+	}
+}
+
+/*
+ * The kernel core's redistributor as the GIC sees it after a hang: is its timer (PPI 27) enabled,
+ * pending, or stuck active (taken and never deactivated)?
+ */
+static void
+gic_report_core(uint64_t mpidr)
+{
+	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
+
+	if (PLAT->gic_redist == 0) {
+		return;
+	}
+	print("GICD_CTLR %x\n", (uint64_t)*(volatile uint32_t *)(uintptr_t)PLAT->gic_dist);
+	for (uint64_t frame = PLAT->gic_redist, n = 0; n < 64; frame += 0x20000, n++) {
+		uint64_t typer = *(volatile uint64_t *)(uintptr_t)(frame + 0x8);
+
+		if ((uint32_t)(typer >> 32) == affinity) {
+			volatile uint32_t *sgi = (volatile uint32_t *)(uintptr_t)(frame + 0x10000);
+
+			print("core %x redistributor %x: WAKER %x IGROUPR0 %x IGRPMODR0 %x ISENABLER0 %x ISPENDR0 %x ISACTIVER0 %x "
+			    "prio(27) %x\n", mpidr, frame, (uint64_t)*(volatile uint32_t *)(uintptr_t)(frame + 0x14),
+			    (uint64_t)sgi[0x80 / 4], (uint64_t)sgi[0xd00 / 4], (uint64_t)sgi[0x100 / 4], (uint64_t)sgi[0x200 / 4],
+			    (uint64_t)sgi[0x300 / 4], (uint64_t)*(volatile uint8_t *)(uintptr_t)(frame + 0x10000 + 0x400 + 27));
+			print("  (bit 27 = the virtual timer: enabled / pending / ACTIVE -- active and never cleared: EOImode)\n");
+			return;
+		}
+		if (typer & (1u << 4)) {
+			break;
+		}
+	}
+	print("core %x: no redistributor found\n", mpidr);
+}
+
+/*
+ * Forensics for a kernel that hung before it could log anything: what it has written so far. Every
+ * segment in memory is compared with the file it was loaded from (the loader's own patches show up
+ * as well: the return slot); zero-fill parts (BSS) are searched for anything not zero. The addresses
+ * are the kernel's (unslid) virtual ones, so they can be looked up in its symbols.
+ */
+static void
+kernel_memory_diff(const struct mach_header_64 *mh, const uint8_t *file, uint64_t slide)
+{
+	const struct load_command *lc = (const struct load_command *)(mh + 1);
+	uint32_t shown = 0;
+
+	print("== what the kernel has written (memory against the file) ==\n");
+	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		const struct segment_command_64 *sg = (const void *)lc;
+		uint64_t changed = 0, bss_written = 0;
+
+		if (lc->cmd != LC_SEGMENT_64 || sg->vmsize == 0) {
+			continue;
+		}
+		char name[17];
+
+		memcpy(name, sg->segname, 16);
+		name[16] = 0;                   /* (a 16-character name has no terminator of its own) */
+		const uint64_t *mem = (const uint64_t *)(sg->vmaddr + slide);
+		const uint64_t *org = (const uint64_t *)(file + sg->fileoff);
+		uint64_t nfile = sg->filesize / 8, nall = sg->vmsize / 8;
+
+		flush_dcache(sg->vmaddr + slide, sg->vmaddr + slide + sg->vmsize);
+		for (uint64_t k = 0; k < nall; k++) {
+			uint64_t want = k < nfile ? org[k] : 0;
+
+			if (mem[k] == want) {
+				continue;
+			}
+			if (k < nfile) {
+				changed++;
+			} else {
+				bss_written++;
+			}
+			if (shown < 12) {
+				shown++;
+				print("  %s %x: %x -> %x\n", name, sg->vmaddr + k * 8, want, mem[k]);
+			}
+		}
+		if (changed != 0 || bss_written != 0) {
+			print("%s: %d words changed, %d zero-fill words written\n", name, changed, bss_written);
+		}
+	}
+	print("== end of the comparison ==\n");
+}
+
+/*
+ * The iOS images from a FAT volume -- on a phone without the USB link (emerald), the microSD card:
+ *   \hackios\system.apfs  the system, into the resident area (/dev/md0, the root), as "oem ramdisk" would
+ *   \hackios\root.apfs    the small image (/dev/md1, /redwood), when the payload carries none
+ * Read before the kernel's memory window is in use; a file that is not there is simply not used.
+ */
+static const uint8_t *sd_md1;
+static uint64_t sd_md1_size;
+
+static efi_file *
+sd_open(const char16 *path, uint64_t *size)
+{
+	static const efi_guid fs_guid = EFI_SIMPLE_FS_GUID, info_guid = EFI_FILE_INFO_GUID;
+	efi_handle *handles;
+	uint64_t count;
+
+	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &fs_guid, NULL, &count, &handles))) {
+		return NULL;
+	}
+	for (uint64_t i = 0; i < count; i++) {
+		efi_simple_fs *fs;
+		efi_file *root, *f;
+		static uint8_t info_buf[512];
+		uint64_t info_size = sizeof(info_buf);
+
+		if (EFI_ERROR(BS->handle_protocol(handles[i], &fs_guid, (void **)&fs)) || EFI_ERROR(fs->open_volume(fs, &root))) {
+			continue;
+		}
+		if (EFI_ERROR(root->open(root, &f, path, EFI_FILE_MODE_READ, 0))) {
+			root->close(root);
+			continue;
+		}
+		root->close(root);
+		if (EFI_ERROR(f->get_info(f, &info_guid, &info_size, info_buf))) {
+			f->close(f);
+			continue;
+		}
+		*size = ((const efi_file_info *)info_buf)->file_size;
+		print("sd: volume %d has it, %d bytes\n", i, *size);
+		BS->free_pool(handles);
+		return f;
+	}
+	BS->free_pool(handles);
+	return NULL;
+}
+
+/* read it all, in pieces (a progress line every 256 MB); 1 if every byte came */
+static int
+sd_read_all(efi_file *f, uint8_t *dest, uint64_t size)
+{
+	uint64_t done = 0, started = READ_SYSREG(CNTVCT_EL0);
+
+	while (done < size) {
+		uint64_t chunk = size - done > (16u << 20) ? (16u << 20) : size - done;
+		efi_status st = f->read(f, &chunk, dest + done);
+
+		if (EFI_ERROR(st) || chunk == 0) {
+			print("sd: read failed at %d of %d (%x)\n", done, size, st);
+			return 0;
+		}
+		done += chunk;
+		if ((done & ((256u << 20) - 1)) < chunk || done == size) {
+			print("sd: %d MB of %d\n", done >> 20, size >> 20);
+		}
+	}
+	print("sd: %d bytes in %d ms\n", size, (READ_SYSREG(CNTVCT_EL0) - started) * 1000 / READ_SYSREG(CNTFRQ_EL0));
+	return 1;
+}
+
+/*
+ * MsdcDxe identifies the microSD at 400 kHz, switches it to high speed and only then raises the
+ * clock to 48 MHz -- where nothing answers any more: SdDxe's first command (CMD3) times out, so no
+ * BlockIo, no FAT. Find a clock and sample edge the card answers at, by trying them: deselect,
+ * CMD3 (new RCA), select, read sector 0 and look for the 55 AA of an MBR / boot sector.
+ */
+static volatile uint32_t *sd_msdc;
+
+/* one command through MsdcDxe; prints what came back and what the pins look like when asked to */
+static int64_t
+sd_cmd(struct efi_sdmmc_pt *pt, uint16_t index, uint32_t arg, uint32_t type, uint32_t resp, uint32_t *r0, void *buf,
+    uint32_t len, int verbose)
+{
+	struct sdmmc_cmd c = { index, arg, type, resp };
+	struct sdmmc_status st = { { 0 } };
+	struct sdmmc_packet p = { 1000000, &c, &st, buf, NULL, len, 0, 0 };
+	efi_status e = pt->pass_thru(pt, 0, &p, NULL);
+
+	if (r0 != NULL) {
+		*r0 = st.resp[0];
+	}
+	if (verbose) {
+		/* MSDC_PS: bit 24 the CMD line, 23:16 DAT3..0 (+more), a line stuck low reads as all-zero answers */
+		print("sd:   CMD%d arg %x -> %x resp %x %x %x %x | PS %x INT %x STS %x\n", (uint64_t)index, (uint64_t)arg, e,
+		    (uint64_t)st.resp[0], (uint64_t)st.resp[1], (uint64_t)st.resp[2], (uint64_t)st.resp[3],
+		    (uint64_t)sd_msdc[0x08 / 4], (uint64_t)sd_msdc[0x0c / 4], (uint64_t)sd_msdc[0x3c / 4]);
+	}
+	return EFI_ERROR(e) ? -1 : 0;
+}
+
+static void
+msdc_set_clock(volatile uint32_t *msdc, uint32_t div)
+{
+	uint32_t cfg = msdc[0];
+
+	cfg &= ~((3u << 20) | (0xfffu << 8) | (1u << 22));
+	cfg |= div << 8;                        /* mode 0: 192 MHz / (4 * div) */
+	msdc[0] &= ~2u;
+	msdc[0] = cfg & ~2u;
+	for (int i = 0; i < 1000000 && !(msdc[0] & 0x80); i++) {
+	}
+	msdc[0] |= 2u;
+}
+
+/*
+ * MsdcDxe identifies the microSD at 400 kHz, switches it to high speed and then runs it at 48 MHz,
+ * where SdDxe's CMD3 times out (no BlockIo, no FAT). Start the card over ourselves: reset, identify
+ * at 400 kHz, then read sector 0 at rising clocks (default speed: 25 MHz at most) and keep the
+ * fastest clock whose sector 0 ends in 55 AA. The card is left in stand-by for SdDxe.
+ */
+static void __attribute__((unused))
+sd_tune(void)
+{
+	static const efi_guid pt_guid = EFI_SD_MMC_PASS_THRU_GUID;
+	static const uint32_t divs[] = { 120, 8, 4, 2 };        /* 0.4, 6, 12, 24 MHz */
+	static uint8_t sector[512] __attribute__((aligned(64)));
+	efi_handle *pts;
+	uint64_t npt = 0;
+	struct efi_sdmmc_pt *pt;
+	uint32_t r = 0, ocr = 0, rca = 0, best = 0;
+
+	if (PLAT->mtk_msdc_sd == 0 || EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &pt_guid, NULL, &npt, &pts))) {
+		return;
+	}
+	if (npt == 0 || EFI_ERROR(BS->handle_protocol(pts[0], &pt_guid, (void **)&pt))) {
+		BS->free_pool(pts);
+		return;
+	}
+	BS->free_pool(pts);
+	sd_msdc = (volatile uint32_t *)(uintptr_t)PLAT->mtk_msdc_sd;
+	print("sd: MSDC CFG %x IOCON %x PS %x INT %x SDC_CFG %x STS %x, as MsdcDxe left it\n", (uint64_t)sd_msdc[0],
+	    (uint64_t)sd_msdc[1], (uint64_t)sd_msdc[2], (uint64_t)sd_msdc[3], (uint64_t)sd_msdc[0x30 / 4],
+	    (uint64_t)sd_msdc[0x3c / 4]);
+	sd_cmd(pt, 13, 0, SDMMC_AC, SDMMC_R1, &r, NULL, 0, 1);              /* at 48 MHz, as left */
+
+	msdc_set_clock(sd_msdc, 120);
+	sd_msdc[1] &= ~6u;                                                  /* sample on the rising edge */
+	print("sd: starting the card over at 400 kHz (CFG %x)\n", (uint64_t)sd_msdc[0]);
+	sd_cmd(pt, 0, 0, SDMMC_BC, SDMMC_R1, NULL, NULL, 0, 1);
+	BS->stall(10000);
+	sd_cmd(pt, 8, 0x1aa, SDMMC_BCR, SDMMC_R7, &r, NULL, 0, 1);
+	for (int i = 0; i < 200; i++) {
+		sd_cmd(pt, 55, 0, SDMMC_AC, SDMMC_R1, NULL, NULL, 0, i == 0);
+		sd_cmd(pt, 41, 0x40ff8000, SDMMC_BCR, SDMMC_R3, &ocr, NULL, 0, i == 0);
+		if (ocr & 0x80000000u) {
+			break;
+		}
+		BS->stall(10000);
+	}
+	print("sd: OCR %x (%s)\n", (uint64_t)ocr, (ocr & 0x80000000u) ? "ready" : "NOT READY");
+	sd_cmd(pt, 2, 0, SDMMC_BCR, SDMMC_R2, &r, NULL, 0, 1);
+	if (sd_cmd(pt, 3, 0, SDMMC_BCR, SDMMC_R6, &r, NULL, 0, 1) == 0) {
+		rca = r >> 16;
+	}
+	sd_cmd(pt, 7, rca << 16, SDMMC_AC, SDMMC_R1B, &r, NULL, 0, 1);
+	sd_cmd(pt, 16, 512, SDMMC_AC, SDMMC_R1, &r, NULL, 0, 1);
+	for (unsigned t = 0; t < sizeof(divs) / sizeof(divs[0]); t++) {
+		msdc_set_clock(sd_msdc, divs[t]);
+		for (int i = 0; i < 512; i++) {
+			sector[i] = 0;
+		}
+		int rd = sd_cmd(pt, 17, 0, SDMMC_ADTC, SDMMC_R1, &r, sector, 512, 1);
+
+		print("sd: %d kHz: read sector 0 %s, signature %x, bytes %x %x %x %x\n", (uint64_t)(48000 / divs[t]),
+		    rd == 0 ? "ok" : "FAILED", (uint64_t)(sector[510] | sector[511] << 8), (uint64_t)sector[0],
+		    (uint64_t)sector[1], (uint64_t)sector[446], (uint64_t)sector[450]);
+		if (rd == 0 && sector[510] == 0x55 && sector[511] == 0xaa) {
+			best = divs[t];
+		}
+	}
+	msdc_set_clock(sd_msdc, best ? best : 120);
+	sd_cmd(pt, 7, 0, SDMMC_AC, SDMMC_R1, NULL, NULL, 0, 0);             /* stand-by, for SdDxe */
+	print("sd: RCA %x; SdDxe gets the card at %d kHz%s\n", (uint64_t)rca, (uint64_t)(48000 / (best ? best : 120)),
+	    best ? "" : " (no clock read a good sector 0)");
+}
+
+static void
+sd_load_images(void)
+{
+	static const char16 sys_path[] = u"\\hackios\\system.apfs", root_path[] = u"\\hackios\\root.apfs";
+	struct payload_info pi;
+	uint64_t size;
+	efi_file *f;
+
+	print("== iOS images from a FAT volume (\\hackios\\) ==\n");
+	/* sd_tune(): the card is set up by MsdcDxe now (default speed, clock picked by reading sector 0) */
+	{
+		/*
+		 * EmmcDxe is tried first on the card's SdMmcPassThru: it fails ("DiscoverUserArea(): Assign
+		 * new Rca ... Time out", the card is SD) yet keeps the protocol open BY_DRIVER, so SdDxe is
+		 * refused. Take it off and connect again with every other driver ahead of it: SdDxe gets the
+		 * card, EmmcDxe is then refused in turn.
+		 */
+		static const efi_guid pt_guid = EFI_SD_MMC_PASS_THRU_GUID, db_guid = EFI_DRIVER_BINDING_GUID;
+		efi_handle *pts, *dbs;
+		uint64_t npt = 0, ndb = 0;
+
+		if (!EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &pt_guid, NULL, &npt, &pts))) {
+			for (uint64_t i = 0; i < npt; i++) {
+				struct efi_open_info *info;
+				uint64_t ninfo = 0;
+				void *holder = NULL;
+
+				if (!EFI_ERROR(BS->open_protocol_information(pts[i], &pt_guid, &info, &ninfo))) {
+					for (uint64_t k = 0; k < ninfo; k++) {
+						if (info[k].attributes & EFI_OPEN_BY_DRIVER) {
+							holder = info[k].agent;
+						}
+					}
+					BS->free_pool(info);
+				}
+				print("sd: SdMmcPassThru %d (handle %x): held by driver %x\n", i, (uint64_t)(uintptr_t)pts[i],
+				    (uint64_t)(uintptr_t)holder);
+				if (holder == NULL || EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &db_guid, NULL, &ndb, &dbs))) {
+					continue;
+				}
+				efi_status st = BS->disconnect_controller(pts[i], holder, NULL);
+				uint64_t n = 0;
+
+				for (uint64_t k = 0; k < ndb; k++) {
+					if (dbs[k] != holder) {
+						dbs[n++] = dbs[k];
+					}
+				}
+				dbs[n] = NULL;          /* the buffer had room: one handle was dropped */
+				efi_status st2 = BS->connect_controller(pts[i], dbs, NULL, 1);
+
+				BS->free_pool(dbs);
+				holder = NULL;
+				if (!EFI_ERROR(BS->open_protocol_information(pts[i], &pt_guid, &info, &ninfo))) {
+					for (uint64_t k = 0; k < ninfo; k++) {
+						if (info[k].attributes & EFI_OPEN_BY_DRIVER) {
+							holder = info[k].agent;
+						}
+					}
+					BS->free_pool(info);
+				}
+				print("sd: disconnect %x, reconnect without it %x: now held by %x (%d drivers tried first)\n", st, st2,
+				    (uint64_t)(uintptr_t)holder, n);
+			}
+			BS->free_pool(pts);
+		}
+		print("sd: %d SdMmcPassThru controller(s)\n", npt);
+	}
+	{
+		/*
+		 * MsdcDxe finds the card and installs SdMmcPassThru, but nothing connects SdDxe, PartitionDxe
+		 * and Fat to it (this BDS boots from the internal storage only): connect every handle, twice
+		 * (each round can add children), so the card's BlockIo and its FAT volume appear.
+		 */
+		for (int round = 0; round < 2; round++) {
+			efi_handle *handles;
+			uint64_t count = 0, ok = 0;
+
+			if (EFI_ERROR(BS->locate_handle_buffer(AllHandles, NULL, NULL, &count, &handles))) {
+				break;
+			}
+			for (uint64_t i = 0; i < count; i++) {
+				if (!EFI_ERROR(BS->connect_controller(handles[i], NULL, NULL, 1))) {
+					ok++;
+				}
+			}
+			BS->free_pool(handles);
+			print("sd: connect round %d: %d handles, %d took a driver\n", round, count, ok);
+		}
+	}
+	{
+		static const efi_guid fs_guid = EFI_SIMPLE_FS_GUID;
+		efi_handle *handles;
+		uint64_t count = 0;
+
+		if (!EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &fs_guid, NULL, &count, &handles))) {
+			BS->free_pool(handles);
+		}
+		print("sd: %d FAT volume(s) seen by the firmware\n", count);
+	}
+	{
+		/* and the block devices under them: is the card there at all, whole and in partitions? */
+		static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+		efi_handle *handles;
+		uint64_t count = 0;
+
+		if (!EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &blk_guid, NULL, &count, &handles))) {
+			for (uint64_t i = 0; i < count; i++) {
+				efi_block_io *bio;
+
+				if (!EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio)) && bio->media != NULL) {
+					print("sd: block device %d: %s, %d blocks of %d, removable %d present %d\n", i,
+					    bio->media->logical ? "partition" : "whole disk", bio->media->last_block + 1,
+					    (uint64_t)bio->media->block_size, (uint64_t)bio->media->removable,
+					    (uint64_t)bio->media->present);
+				}
+			}
+			BS->free_pool(handles);
+		}
+		print("sd: %d block device(s) in all\n", count);
+	}
+	parse_payload(&pi, 0);
+	/* the small one first, into memory of its own (the window is chosen from what is left) */
+	if (pi.ramdisk == NULL && (f = sd_open(root_path, &size)) != NULL) {
+		uint64_t addr = 0;
+
+		if (size != 0 && !EFI_ERROR(BS->allocate_pages(AllocateAnyPages, EfiLoaderData, (size + 0xfff) >> 12, &addr)) &&
+		    sd_read_all(f, (uint8_t *)(uintptr_t)addr, size)) {
+			sd_md1 = (const uint8_t *)(uintptr_t)addr;
+			sd_md1_size = size;
+			print("sd: root.apfs is md1 (%d bytes)\n", size);
+		}
+		f->close(f);
+	}
+	if ((f = sd_open(sys_path, &size)) == NULL) {
+		print("sd: no \\hackios\\system.apfs on any FAT volume\n");
+		return;
+	}
+	if (!choose_window(&pi) || win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE ||
+	    size > win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE) {
+		print("sd: system.apfs (%d bytes) does not fit the memory window\n", size);
+		f->close(f);
+		return;
+	}
+	resident_rd_size = 0;
+	if (sd_read_all(f, (uint8_t *)(uintptr_t)(win_base + RESIDENT_RD_OFFSET), size)) {
+		resident_rd_size = size;
+		print("sd: system.apfs is resident at %x: md0, the root\n", win_base + RESIDENT_RD_OFFSET);
+	}
+	f->close(f);
+}
+
+/*
+ * Bring-up without a USB link: one boot, the kernel run once for each of its checkpoints in the order
+ * it passes them (start.s, then arm_init: see LOADER_CHECKPOINT / loader_checkpoint() in XNU). A run
+ * that comes back stopped there means the kernel got that far; the first one that does not shows
+ * where it stops. A hung kernel keeps its core, so the sweep ends there.
+ */
 static int starts_with(const char *s, const char *prefix);
+static int run_kernel(int have_checkpoint, uint64_t checkpoint);
+
+static void
+checkpoint_sweep(void)
+{
+	static const uint64_t order[] = {
+		1, 2, 3, 4, 5,                          /* start.s: entry, vectors, page tables, MMU on */
+		10, 11, 30, 31, 32, 33, 34, 35, 12,     /* arm_init: platform expert, timer regs, topology */
+		40, 41, 42, 43, 44, 13, 14, 15, 16,     /* boot cpu, thread, rtclock, startup, cpu_init */
+		17, 18, 19, 20, 21,                     /* arm_vm_init, serial, kprintf, console, machine_startup */
+	};
+
+	for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+		print("== SWEEP: checkpoint %d ==\n", order[i]);
+		run_kernel(1, order[i]);
+		if (!starts_with(last_result, "checkpoint")) {
+			print("== SWEEP: the kernel did not come back from checkpoint %d (%s); ", order[i], last_result);
+			if (i == 0) {
+				print("it never reached the first one ==\n");
+			} else {
+				print("it got past %d and stops before %d ==\n", order[i - 1], order[i]);
+			}
+			return;
+		}
+	}
+	print("== SWEEP: every checkpoint reached ==\n");
+}
 
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
@@ -2731,6 +3703,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
 		print("no kernel in payload\n");
 		return 0;
+	}
+	if (pi.ramdisk == NULL && sd_md1 != NULL) {
+		pi.ramdisk = sd_md1;                    /* \\hackios\\root.apfs from the microSD card */
+		pi.ramdisk_size = (uint32_t)sd_md1_size;
 	}
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
@@ -2763,6 +3739,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 	print("kernel va %x..%x entry %x\n", vm_lo, vm_hi, entry_va);
+	live_va_lo = vm_lo;
+	live_va_hi = vm_hi;
 	if (vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET || entry_va == 0) {
 		print("unexpected kernel layout\n");
 		return 0;
@@ -3305,6 +4283,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				/* the kernel still has that core; what it logged can be had all the same */
 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
 				    (uint64_t)SILENCE_SECONDS);
+				gic_report_core(kernel_mpidr);
+				kernel_state_report(mh, kernel, slide);
+				kernel_memory_diff(mh, kernel, slide);
 				set_result("hung", loader_ctx[CTX_LOG_LEN], 0);
 				write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
 				return 1;
@@ -3348,7 +4329,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	recording_data = NULL;
 	recording_len = 0;
-	if (kernel_live != NULL && kernel_live->recording != 0 && checkpoint != CHECKPOINT_SELFTEST) {
+	if (live_usable(kernel_live) && kernel_live->recording != 0 && checkpoint != CHECKPOINT_SELFTEST) {
 		const uint64_t *recording = (const uint64_t *)(kernel_live->recording + slide);
 
 		if (recording[0] != 0 && recording[1] > 24 && recording[1] <= (1ULL << 30)) {
@@ -3359,7 +4340,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	sound_data = NULL;
 	sound_len = 0;
-	if (kernel_live != NULL && kernel_live->magic2 == KERNEL_LIVE_MAGIC2 && kernel_live->sound != 0 &&
+	if (live_usable(kernel_live) && kernel_live->magic2 == KERNEL_LIVE_MAGIC2 && kernel_live->sound != 0 &&
 	    checkpoint != CHECKPOINT_SELFTEST) {
 		const uint64_t *sound = (const uint64_t *)(kernel_live->sound + slide);
 
@@ -3930,14 +4911,42 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		if (SCREEN.base == 0xE1000000ULL) {
-			PLAT = &platform_redwood;
-		} else {
+		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
+			if (platforms[i]->fb_base == SCREEN.base)
+				PLAT = platforms[i];
+		if (PLAT == &platform_qemu_virt)
 			ramfb_phone_screen();
-		}
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
 	print("platform %s\n", PLAT->name);
+	if (PLAT->payload_base != 0) {
+		payload_base = PLAT->payload_base;
+	}
+	if (PLAT->silence_seconds != 0) {
+		silence_seconds = PLAT->silence_seconds;
+	}
+	if (PLAT->ramoops != 0 && PLAT->ramoops_size > 12) {
+		/* go on after what is there already (UEFI's stage 0), or start the zone afresh */
+		volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)PLAT->ramoops;
+
+		ramoops_max = (uint32_t)PLAT->ramoops_size - 12;
+		ramoops_data = (uint8_t *)(uintptr_t)(PLAT->ramoops + 12);
+		if (h[0] != 0x43474244 || h[2] > ramoops_max) {
+			h[0] = 0x43474244, h[1] = h[2] = 0;
+		}
+		ramoops_hdr = h;
+		for (uint64_t i = 0; i < log_len; i++) {     /* what was said before the platform was known */
+			ramoops_put(log_buf[i]);
+		}
+		/*
+		 * The log goes to ramoops; on the screen (the firmware's text console over a 1088 x 2400
+		 * framebuffer) it is unreadable and scrolling it is slow enough that a long kernel log was
+		 * cut short by the reset at the end.
+		 */
+		screen_quiet = 1;
+		mtk_reset_report();
+		mtk_display_opaque();
+	}
 
 	install_exception_hook();
 	wdt_arm();
@@ -3948,8 +4957,13 @@ efi_main(efi_handle image, efi_system_table *st)
 		usb_command_loop();
 	}
 
-	/* One-shot mode: run the kernel that came with the image, then reset. */
-	if (have_payload) {
+	/* One-shot mode: run the kernel that came with the image (or sweep its checkpoints), then reset. */
+	if (have_payload && !pi.usb_mode) {
+		sd_load_images();
+	}
+	if (have_payload && pi.sweep) {
+		checkpoint_sweep();
+	} else if (have_payload) {
 		run_kernel(0, 0);
 	}
 	reboot();

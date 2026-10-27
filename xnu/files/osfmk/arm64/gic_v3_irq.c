@@ -495,6 +495,13 @@ gic_v3_irq_cpu_init(void)
 	 * waiting for an end that never comes.
 	 */
 	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
+	/*
+	 * EOImode 0: the write to ICC_EOIR1 both drops the priority and deactivates the interrupt
+	 * (this driver never writes ICC_DIR). MediaTek's firmware leaves EOImode 1 on the cores it
+	 * has run (emerald: ICC_CTLR_EL1 0x8402); with it every interrupt stays active after the
+	 * first, that core sees no more timer ticks or signals, and the others wait on it forever.
+	 */
+	__builtin_arm_wsr64("ICC_CTLR_EL1", __builtin_arm_rsr64("ICC_CTLR_EL1") & ~(uint64_t)2);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);

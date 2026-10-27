@@ -1,0 +1,29 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = MsdcImplLib
+  FILE_GUID                      = 3F2B8C61-7D4E-4A9B-8E25-6C1F0A9D7E43
+  MODULE_TYPE                    = SEC
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = MsdcImplLib
+  CONSTRUCTOR                    = MsdcLibConstructor
+
+[Sources]
+  MsdcImplLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  MediaTekPkg/MediaTekPkg.dec
+
+[LibraryClasses]
+  UefiBootServicesTableLib
+  DebugLib
+
+[Protocols]
+  gMediaTekGpioProtocolGuid
+  gMediaTekClockProtocolGuid
+  gMediaTekPmicProtocolGuid
+
+[FixedPcd]
+  gMediaTekPkgTokenSpaceGuid.PcdStorageIsEMMC

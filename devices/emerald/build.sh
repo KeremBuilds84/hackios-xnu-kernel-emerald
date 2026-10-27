@@ -1,0 +1,50 @@
+#!/bin/bash
+# emerald: build what a run needs and pack it into out/emerald-boot.img, to flash to boot_a.
+#
+# usage: devices/emerald/build.sh          (from anywhere; works in the repository's top directory)
+#   SKIP="kernel loader boot"   leave steps out (the usual: SKIP=kernel, with the kernel built by `make kernel`)
+#   UEFI_FD=...                 the UEFI to use (default: Mu-Silicium's DEBUG build of emeraldPkg)
+#
+#   1. kernel   xnu/apply.sh, xnu-deps/setup.sh, xnu-build.sh  (needs theos + iPhoneOS16.5.sdk; LC_ALL=C)
+#   2. loader   xnuloader/build.sh                             (makes xnuloader/identity.h if missing)
+#   3. boot     xnuloader/mkpayload.py + mkxnuimg.py -> out/emerald-boot.img
+# The iOS images are not in the boot image: the loader reads \hackios\system.apfs and root.apfs off the microSD.
+set -e
+cd "$(dirname "$(readlink -f "$0")")/../.."
+die() { echo "emerald/build.sh: $*" >&2; exit 1; }
+. devices/emerald/device.conf
+export LC_ALL=C
+skip() { [[ " ${SKIP:-} " == *" $1 "* ]]; }
+mkdir -p out
+K=xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+
+if ! skip kernel; then
+	[ -d xnu-src/xnu-8796.121.2 ] || xnu/apply.sh
+	[ -x xnu-deps/host/bin/xnu-clang ] || xnu-deps/setup.sh
+	touch out/.kernel-start
+	# the export check fails after the kernel is linked, on purpose (xnu/README.md): judge by the file
+	./xnu-build.sh -j"$(nproc)" -k > out/kernel-build.log 2>&1 || true
+	[ -f $K ] && [ $K -nt out/.kernel-start ] || die "kernel build failed, see out/kernel-build.log"
+	echo "build: kernel $(stat -c %s $K) bytes"
+fi
+
+if ! skip loader; then
+	xnuloader/build.sh > /dev/null && echo "build: loader xnuloader/loader.efi"
+fi
+
+if ! skip boot; then
+	L=xnuloader/loader.efi
+	[ -f $L ] || die "no $L: build the loader (drop loader from SKIP)"
+	[ -f $K ] || die "no $K: build the kernel (make kernel, or drop kernel from SKIP)"
+	UEFI_FD=${UEFI_FD:-Mu-Silicium/Build/emeraldPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd}
+	[ -f "$UEFI_FD" ] || die "no $UEFI_FD: build the UEFI (devices/emerald/README.md) or set UEFI_FD"
+	echo "build: kernel sha256 $(sha256sum $K | cut -c1-16)..."
+	# one-shot: loader, kernel and arguments together; the loader runs the kernel for DEFAULT_SECS
+	# (iOS from the microSD), copies the log into ramoops, then resets
+	python3 xnuloader/mkpayload.py -o out/emerald-payload.bin loader.efi=$L kernel=$K \
+		--cmdline "loader_return_after=$DEFAULT_SECS epoch=$(date +%s) $BOOTARGS" ${SWEEP:+--sweep} > /dev/null
+	FD_BASE=$FD_BASE FD_SIZE=$FD_SIZE PAYLOAD_BASE=$PAYLOAD_BASE UEFI_FD=$UEFI_FD DTB=$DTB UEFI_TARGET=$UEFI_TARGET \
+		BOOT_HEADER=$BOOT_HEADER APPEND_DTB=$APPEND_DTB BOOT_OS_VERSION=$BOOT_OS_VERSION \
+		BOOT_OS_PATCH_LEVEL=$BOOT_OS_PATCH_LEVEL python3 mkxnuimg.py -p out/emerald-payload.bin -o out/emerald-boot.img
+	echo "build: out/emerald-boot.img -- adb reboot bootloader; fastboot flash boot out/emerald-boot.img; fastboot reboot"
+fi

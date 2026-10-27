@@ -531,6 +531,146 @@ out:
 	thread_terminate(current_thread());
 }
 
+/* ---- emerald (Redmi Note 13 Pro 4G: MT6789 with an MT6358/MT6366 PMIC), boot-arg buttons=2 --------- */
+/*
+ * Which key is where, from the phone's own device tree (mt6789.dts, mt6366.dtsi "mt6366keys"):
+ *   power        PWRKEY of the PMIC         (keycode 116)   TOPSTATUS 0x28 bit 1, 0 while held
+ *   volume up    HOMEKEY of the PMIC        (keycode 115)   TOPSTATUS 0x28 bit 3, 0 while held
+ *   volume down  key 0 of the SoC's keypad  (kp@10010000, hw-init-map <114 ...>)  KP_MEM1 bit 0, 0 while held
+ * The PMIC is read through the PMIC wrapper's channel for this processor (WACS2), as Linux's
+ * mtk-pmic-wrap and Mu-Silicium's PmicWrapperDxe do: wait for idle, write the address, wait for
+ * "valid", take the data, clear "valid". Nothing is written to the PMIC, nor to the keypad (the
+ * bootloader reads volume down itself, so it has left the keypad on; step 1 prints its setup).
+ */
+#define MTK_PWRAP_PHYS          0x10026000UL
+#define MTK_PWRAP_SIZE          0x1000UL
+#define PWRAP_WACS2_CMD         0x880
+#define PWRAP_WACS2_VLDCLR      0x8a4
+#define PWRAP_WACS2_RDATA       0x8a8           /* [3:1] the state of the channel */
+#define PWRAP_SWINF2_RDATA      0x894           /* the data read, [15:0] */
+#define WACS_STATE(v)           (((v) >> 1) & 7)
+#define WACS_IDLE               0
+#define WACS_WFVLDCLR           6
+#define MT6358_TOPSTATUS        0x28
+#define MT6358_PWRKEY           0x2
+#define MT6358_HOMEKEY          0x8
+
+#define MTK_KP_PHYS             0x10010000UL
+#define MTK_KP_SIZE             0x1000UL
+#define KP_STA                  0x00
+#define KP_MEM1                 0x04
+#define KP_DEBOUNCE             0x18
+#define KP_SEL                  0x20
+#define KP_EN                   0x24
+
+static vm_offset_t mtk_pwrap, mtk_kp;
+
+static bool
+mtk_wacs_wait(unsigned state)
+{
+	for (unsigned i = 0; i < 2000; i++) {
+		if (WACS_STATE(rd(mtk_pwrap + PWRAP_WACS2_RDATA)) == state) {
+			return true;
+		}
+		delay(1);
+	}
+	return false;
+}
+
+static bool
+mtk_pmic_read(uint32_t address, uint16_t *value)
+{
+	uint64_t start = mach_absolute_time(), took;
+	bool ok = false;
+
+	bus.reads++;
+	if (WACS_STATE(rd(mtk_pwrap + PWRAP_WACS2_RDATA)) == WACS_WFVLDCLR) {
+		wr(mtk_pwrap + PWRAP_WACS2_VLDCLR, 1);  /* somebody's read left unfinished */
+	}
+	if (mtk_wacs_wait(WACS_IDLE)) {
+		wr(mtk_pwrap + PWRAP_WACS2_CMD, address);
+		if (mtk_wacs_wait(WACS_WFVLDCLR)) {
+			*value = (uint16_t)rd(mtk_pwrap + PWRAP_SWINF2_RDATA);
+			wr(mtk_pwrap + PWRAP_WACS2_VLDCLR, 1);
+			ok = true;
+		}
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - start, &took);
+	bus.total_ns += took;
+	bus.last_ns = took;
+	if (took > bus.longest_ns) {
+		bus.longest_ns = took;
+	}
+	if (!ok) {
+		bus.failed++;
+	}
+	return ok;
+}
+
+static void
+mtk_buttons_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint16_t top = 0, last_top = 0xffff, kp = 0, last_kp = 0xffff;
+	unsigned raw_shown = 0, raw_limit = 40;
+
+	PE_parse_boot_argn("buttons_raw", &raw_limit, sizeof(raw_limit));
+	printf("buttons: emerald: PMIC wrapper at %#lx, keypad at %#lx\n", MTK_PWRAP_PHYS, MTK_KP_PHYS);
+	mtk_pwrap = ml_io_map(MTK_PWRAP_PHYS, MTK_PWRAP_SIZE);
+	mtk_kp = ml_io_map(MTK_KP_PHYS, MTK_KP_SIZE);
+	printf("buttons: keypad: status %#x, mem1 %#x, debounce %#x, sel %#x, enable %#x\n", rd(mtk_kp + KP_STA) & 0xffff,
+	    rd(mtk_kp + KP_MEM1) & 0xffff, rd(mtk_kp + KP_DEBOUNCE) & 0xffff, rd(mtk_kp + KP_SEL) & 0xffff,
+	    rd(mtk_kp + KP_EN) & 0xffff);
+	if (!mtk_pmic_read(MT6358_TOPSTATUS, &top)) {
+		printf("buttons: reading the PMIC's TOPSTATUS failed (channel state %#x): power and volume up left out\n",
+		    rd(mtk_pwrap + PWRAP_WACS2_RDATA));
+	} else {
+		printf("buttons: PMIC TOPSTATUS %#06x (power %s, volume up %s), read in %llu us\n", top,
+		    (top & MT6358_PWRKEY) ? "up" : "held", (top & MT6358_HOMEKEY) ? "up" : "held", bus.last_ns / 1000);
+		power.usable = volume_up.usable = true;
+		power.last = !(top & MT6358_PWRKEY);
+		volume_up.last = !(top & MT6358_HOMEKEY);
+	}
+	kp = (uint16_t)rd(mtk_kp + KP_MEM1);
+	volume_down.usable = true;
+	volume_down.last = !(kp & 1);
+	if (power.last || volume_up.last || volume_down.last) {
+		printf("buttons: a key reads as held before anything was watched:%s%s%s. It is not reported until it has been "
+		    "seen released\n", power.last ? " power" : "", volume_up.last ? " volume-up" : "",
+		    volume_down.last ? " volume-down" : "");
+	}
+	power.live = power.usable && !power.last;
+	volume_up.live = volume_up.usable && !volume_up.last;
+	volume_down.live = !volume_down.last;
+	printf("buttons: watching%s%s volume-down, every %u ms: power is the side button\n", power.usable ? " power" : "",
+	    volume_up.usable ? " volume-up" : "", POLL_MS);
+
+	for (unsigned tick = 1;; tick++) {
+		if (power.usable) {
+			if (mtk_pmic_read(MT6358_TOPSTATUS, &top)) {
+				button_look(&power, !(top & MT6358_PWRKEY));
+				button_look(&volume_up, !(top & MT6358_HOMEKEY));
+			}
+		}
+		kp = (uint16_t)rd(mtk_kp + KP_MEM1);
+		button_look(&volume_down, !(kp & 1));
+		/* the raw words whenever they change, a few dozen times: to check the bits against a hand */
+		if ((top != last_top || kp != last_kp) && raw_shown < raw_limit) {
+			raw_shown++;
+			printf("buttons: raw TOPSTATUS %#06x, KP_MEM1 %#06x\n", top, kp);
+		}
+		last_top = top;
+		last_kp = kp;
+		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
+			say_summary();
+		}
+		if (power.usable && bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
+			printf("buttons: more than half of %llu PMIC reads have failed: power and volume up given up\n", bus.reads);
+			power.usable = volume_up.usable = false;
+		}
+		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+	}
+}
+
 void
 hakios_buttons_init(void)
 {
@@ -544,9 +684,17 @@ hakios_buttons_init(void)
 	if (!PE_parse_boot_argn("buttons", &enabled, sizeof(enabled))) {
 		uint32_t touch_screen = 0;
 
-		enabled = PE_parse_boot_argn("touchscreen", &touch_screen, sizeof(touch_screen)) && touch_screen != 0;
+		if (PE_parse_boot_argn("touchscreen", &touch_screen, sizeof(touch_screen)) && touch_screen != 0) {
+			enabled = touch_screen == 2 ? 2 : 1;    /* touchscreen=2 is emerald: its keys too */
+		}
 	}
 	if (!enabled) {
+		return;
+	}
+	if (enabled == 2) {
+		if (kernel_thread_start(mtk_buttons_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
 		return;
 	}
 	PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));

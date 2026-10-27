@@ -1,0 +1,13 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = RamoopsSerialPortLib
+  FILE_GUID                      = 5B0E2C7A-61D4-4E8B-9A3F-2C1D7E6F8A01
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = SerialPortLib
+
+[Sources]
+  RamoopsSerialPortLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec

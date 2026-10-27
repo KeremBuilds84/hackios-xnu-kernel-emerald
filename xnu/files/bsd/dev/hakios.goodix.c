@@ -37,6 +37,32 @@
 #include <sys/systm.h>
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+extern void loader_log_line(const char *line);
+
+static bool mtk;
+
+/*
+ * A line of this driver's: to the kernel's log, and on emerald also straight into the loader's log.
+ * Once iOS is up, printf goes to os_log and not to the console the loader watches, and the loader's
+ * log is what survives a forced reset (it copies the lines it sees into ramoops).
+ */
+static void
+say(const char *format, ...) __printflike(1, 2);
+
+static void
+say(const char *format, ...)
+{
+	char line[192];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	printf("%s", line);
+	if (mtk) {
+		loader_log_line(line);
+	}
+}
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -81,28 +107,75 @@ sleep_ms(uint32_t ms)
 #define PIN_MOSI                53
 #define PIN_CLK                 54
 #define PIN_CS                  55
-#define PIN_INT                 81      /* low = the chip has a report */
-#define PIN_RESET               105     /* low = in reset */
-#define PIN_AVDD                107     /* high = analog supply on */
+static unsigned pin_int = 81, pin_reset = 105, pin_avdd = 107;  /* emerald: 9, 152, 53 */
+#define PIN_INT                 pin_int         /* low = the chip has a report */
+#define PIN_RESET               pin_reset       /* low = in reset */
+#define PIN_AVDD                pin_avdd        /* high = analog supply on */
 #define PIN_FOCALTECH_ID        68      /* FocalTech if this reads 0 ... */
 #define PIN_GOODIX_ID           96      /* ... and this reads 1 (sm8350-kernel-OKX convention) */
 #define PIN_FUNCTION_SPI        1       /* "qup15" */
 
+/*
+ * emerald (Redmi Note 13 Pro 4G, MediaTek MT6789), boot-arg touchscreen=2: the same FocalTech chip
+ * protocol on MediaTek parts. Pins: the GPIO block at 0x10005000 (pinctrl-mt6789.c: direction 0x000,
+ * output 0x100, input 0x200, one bit a pin, 0x10 for every 32 pins; mode 0x300, four bits a pin, 0x10
+ * for every 8). The chip's I/O supply is behind GPIO 157 and its analog supply behind GPIO 53 (the
+ * device tree's focaltech,iovdd-gpio / avdd-gpio), so there is no regulator to talk to.
+ */
+static vm_offset_t mtk_gpio, mtk_top, mtk_infra, mtk_spi;
+#define MTK_GPIO_PHYS           0x10005000UL
+#define MTK_TOP_PHYS            0x10000000UL    /* topckgen */
+#define MTK_INFRA_PHYS          0x10001000UL    /* infracfg_ao */
+#define MTK_SPI1_PHYS           0x11010000UL    /* spi1, the touch chip's bus (mediatek,mt6789-spi) */
+#define MTK_PIN_IOVDD           157
+#define MTK_PIN_SPI_CLK         34              /* 34-37 in mode 1: SPI1_CLK, CSB, MO, MI */
+#define MTK_PIN_SPI_MISO        37
+
+static void
+mtk_gpio_mode(unsigned pin, unsigned mode)
+{
+	vm_offset_t reg = mtk_gpio + 0x300 + 0x10 * (pin / 8);
+	unsigned shift = 4 * (pin % 8);
+
+	wr(reg, (rd(reg) & ~(0xfu << shift)) | (mode & 0xf) << shift);
+}
+
+static void
+mtk_gpio_bit(unsigned base, unsigned pin, bool on)
+{
+	vm_offset_t reg = mtk_gpio + base + 0x10 * (pin / 32);
+
+	wr(reg, on ? rd(reg) | 1u << (pin % 32) : rd(reg) & ~(1u << (pin % 32)));
+}
+
 static void
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
 {
+	if (mtk) {
+		/* pulls and drive strength stay as the boot loader left them */
+		mtk_gpio_mode(pin, function);
+		mtk_gpio_bit(0x000, pin, output);
+		return;
+	}
 	wr(GPIO_CFG(pin), pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0));
 }
 
 static void
 gpio_set(unsigned pin, bool high)
 {
+	if (mtk) {
+		mtk_gpio_bit(0x100, pin, high);
+		return;
+	}
 	wr(GPIO_IO(pin), high ? 2 : 0);
 }
 
 static bool
 gpio_get(unsigned pin)
 {
+	if (mtk) {
+		return (rd(mtk_gpio + 0x200 + 0x10 * (pin / 32)) >> (pin % 32)) & 1;
+	}
 	return rd(GPIO_IO(pin)) & 1;
 }
 
@@ -912,7 +985,7 @@ goodix_poll(void)
 #define FOCALTECH_CHIP_ID_L         0x9f
 #define FOCALTECH_TOUCH_DATA        0x01		/* the touch report lives at this address */
 #define FOCALTECH_MAX_TOUCHES       10
-#define FOCALTECH_TOUCH_REPORT_LEN  (2 + 6 * FOCALTECH_MAX_TOUCHES)
+#define FOCALTECH_TOUCH_REPORT_LEN  (4 + 6 * FOCALTECH_MAX_TOUCHES)   /* emerald's has 2 more bytes in front */
 #define FOCALTECH_MAX_TRANSFER      (7 + FOCALTECH_TOUCH_REPORT_LEN + 2)
 
 static uint8_t focaltech_tx[FOCALTECH_MAX_TRANSFER], focaltech_rx[FOCALTECH_MAX_TRANSFER];
@@ -1059,8 +1132,9 @@ focaltech_wait_valid(uint8_t *high, uint8_t *low)
 	for (int attempt = 0; attempt < 5; attempt++) {
 		if (focaltech_read(FOCALTECH_CHIP_ID_H, high, 1) &&
 		    focaltech_read(FOCALTECH_CHIP_ID_L, low, 1) &&
-		    *high == 0x56 && *low == 0x62) {
-			printf("focaltech: FT3680 runtime ID valid after %d attempt(s)\n", attempt + 1);
+		    *high == 0x56 && (*low == 0x62 || (mtk && *low == 0x72))) {
+			/* 56 62: redwood's FT3680; 56 72: emerald's chip (its firmware is in the chip's flash) */
+			say("focaltech: runtime ID %02x %02x valid after %d attempt(s)\n", *high, *low, attempt + 1);
 			return true;
 		}
 		sleep_ms(200);			/* vendor INTERVAL_READ_REG */
@@ -1085,10 +1159,10 @@ focaltech_enter_boot_rom(void)
 		sleep_ms(FTS_CMD_START_DELAY + cnt * 8);
 		if (focaltech_read_boot_id(&boot_high, &boot_low) &&
 		    boot_high == 0x56 && boot_low == 0x62) {
-			printf("focaltech: in boot ROM after reset %d\n", cnt);
+			say("focaltech: in boot ROM after reset %d\n", cnt);
 			return true;
 		}
-		printf("focaltech: boot ID attempt %d: %02x %02x (not 56 62)\n", cnt, boot_high, boot_low);
+		say("focaltech: boot ID attempt %d: %02x %02x (not 56 62)\n", cnt, boot_high, boot_low);
 	}
 	return false;
 }
@@ -1112,11 +1186,11 @@ focaltech_write_pram(const uint8_t *buf, uint32_t len)
 		addr_bytes[1] = (uint8_t)(offset >> 8);
 		addr_bytes[2] = (uint8_t)offset;
 		if (!focaltech_write(FTS_ROMBOOT_CMD_SET_PRAM_ADDR, addr_bytes, 3)) {
-			printf("focaltech: PRAM address write failed at offset %u\n", offset);
+			say("focaltech: PRAM address write failed at offset %u\n", offset);
 			return false;
 		}
 		if (!focaltech_write(FTS_ROMBOOT_CMD_WRITE, buf + offset, chunk)) {
-			printf("focaltech: PRAM data write failed at offset %u\n", offset);
+			say("focaltech: PRAM data write failed at offset %u\n", offset);
 			return false;
 		}
 	}
@@ -1144,22 +1218,41 @@ focaltech_probe(bool verbose)
 	if (focaltech_wait_valid(&high, &low)) {
 		return true;
 	}
-
-	if (!focaltech_enter_boot_rom()) {
+	if (mtk) {
+		/*
+		 * emerald's chip runs the firmware in its own flash: a reset starts it. The firmware below is
+		 * redwood's FT3680's and must not go into another chip.
+		 */
+		for (int cnt = 0; cnt < 3; cnt++) {
+			gpio_set(PIN_RESET, false);
+			sleep_ms(5);
+			gpio_set(PIN_RESET, true);
+			sleep_ms(200 + 100 * cnt);
+			if (focaltech_wait_valid(&high, &low)) {
+				return true;
+			}
+		}
 		if (verbose) {
-			printf("focaltech: chip not in boot ROM; last read runtime %02x %02x\n", high, low);
+			say("focaltech: no runtime ID after resets (last %02x %02x)\n", high, low);
 		}
 		return false;
 	}
 
-	printf("focaltech: downloading %u bytes of firmware to PRAM...\n", FOCALTECH_FW_LENGTH);
-	if (!focaltech_write_pram(focaltech_fw, FOCALTECH_FW_LENGTH)) {
-		printf("focaltech: PRAM download failed\n");
+	if (!focaltech_enter_boot_rom()) {
+		if (verbose) {
+			say("focaltech: chip not in boot ROM; last read runtime %02x %02x\n", high, low);
+		}
 		return false;
 	}
-	printf("focaltech: PRAM download complete; starting application\n");
+
+	say("focaltech: downloading %u bytes of firmware to PRAM...\n", FOCALTECH_FW_LENGTH);
+	if (!focaltech_write_pram(focaltech_fw, FOCALTECH_FW_LENGTH)) {
+		say("focaltech: PRAM download failed\n");
+		return false;
+	}
+	say("focaltech: PRAM download complete; starting application\n");
 	if (!focaltech_start_app()) {
-		printf("focaltech: start-app command failed\n");
+		say("focaltech: start-app command failed\n");
 		return false;
 	}
 	sleep_ms(300);			/* firmware needs time to initialize all peripherals */
@@ -1168,7 +1261,7 @@ focaltech_probe(bool verbose)
 		return true;
 	}
 	if (verbose) {
-		printf("focaltech: firmware did not come up (last runtime read %02x %02x)\n", high, low);
+		say("focaltech: firmware did not come up (last runtime read %02x %02x)\n", high, low);
 	}
 	return false;
 }
@@ -1218,6 +1311,12 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 		return;
 	}
 	seen.touches++;
+	if (x >= max_report_x) {
+		x = max_report_x - 1;           /* the chip reports up to the maximum itself (17280 of 17280) */
+	}
+	if (y >= max_report_y) {
+		y = max_report_y - 1;
+	}
 	switch (flip) {
 	case 1: x = max_report_x - 1 - x; break;
 	case 2: y = max_report_y - 1 - y; break;
@@ -1237,7 +1336,7 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 	focaltech_contact[id].x = x;
 	focaltech_contact[id].y = y;
 	if (shown++ < 8) {
-		printf("focaltech: finger %u %s at %u, %u\n", id,
+		say("focaltech: finger %u %s at %u, %u\n", id,
 		    event == FOCALTECH_EVENT_DOWN ? "down" : "move", x, y);
 	}
 }
@@ -1254,7 +1353,8 @@ focaltech_report(const uint8_t *report)
 		focaltech_contact[i].seen = false;
 	}
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
-		const uint8_t *touch = report + 2 + 6 * i;
+		/* emerald: two more bytes (ff ff) before the first finger: gesture, count, ff, ff, then 6 a finger */
+		const uint8_t *touch = report + (mtk ? 4 : 2) + 6 * i;
 		uint32_t id = (touch[2] >> 4) & 0x0f;
 		uint32_t event, x, y;
 
@@ -1262,10 +1362,20 @@ focaltech_report(const uint8_t *report)
 			break;			/* no more valid slots in this report */
 		}
 		event = (touch[0] >> 6) & 0x3;
-		x = ((uint32_t)(touch[0] & 0x0f) << 11) | ((uint32_t)touch[1] << 3) |
-		    ((uint32_t)touch[4] >> 5);
-		y = ((uint32_t)(touch[2] & 0x0f) << 11) | ((uint32_t)touch[3] << 3) |
-		    (((uint32_t)touch[4] & 0x1c) >> 2);
+		if (mtk) {
+			/*
+			 * emerald: FocalTech's high-resolution layout, 16 bits an axis (Android's fts_ts reports
+			 * 0..17280 x 0..38400, which 15 bits cannot hold): the top four in the first byte, eight in
+			 * the second, the lowest four in the "pressure" byte (x high nibble, y low nibble)
+			 */
+			x = ((uint32_t)(touch[0] & 0x0f) << 12) | ((uint32_t)touch[1] << 4) | ((uint32_t)touch[4] >> 4);
+			y = ((uint32_t)(touch[2] & 0x0f) << 12) | ((uint32_t)touch[3] << 4) | ((uint32_t)touch[4] & 0x0f);
+		} else {
+			x = ((uint32_t)(touch[0] & 0x0f) << 11) | ((uint32_t)touch[1] << 3) |
+			    ((uint32_t)touch[4] >> 5);
+			y = ((uint32_t)(touch[2] & 0x0f) << 11) | ((uint32_t)touch[3] << 3) |
+			    (((uint32_t)touch[4] & 0x1c) >> 2);
+		}
 		focaltech_contact_update(id, event, x, y, focaltech_max_x, focaltech_max_y);
 	}
 	(void)count;
@@ -1285,14 +1395,45 @@ focaltech_poll(void)
 	static unsigned bad;
 
 	seen.polls++;
-	if (!focaltech_read(FOCALTECH_TOUCH_DATA, report, sizeof(report))) {
+	/* redwood's FT3680 report is two bytes shorter: read only what it has */
+	if (!focaltech_read(FOCALTECH_TOUCH_DATA, report, mtk ? sizeof(report) : sizeof(report) - 2)) {
 		seen.bad++;
 		if (bad++ < 8) {
-			printf("focaltech: SPI read failed for touch report\n");
+			say("focaltech: SPI read failed for touch report\n");
 		}
 		return;
 	}
 	seen.reports++;
+	{
+		/*
+		 * Every report that differs from the one before, byte for byte, up to touch_raw=N of them
+		 * (400 by default, 0 for none) -- not judged by the finger count in report[1]: emerald's chip
+		 * may keep that elsewhere, which is the point of looking. Idle reports (all 00 or all ff) are
+		 * left out.
+		 */
+		static uint8_t previous[FOCALTECH_TOUCH_REPORT_LEN];
+		static unsigned raw_shown, raw_limit = 40;
+		static bool raw_arg;
+		bool idle = true;
+
+		if (!raw_arg) {
+			raw_arg = true;
+			PE_parse_boot_argn("touch_raw", &raw_limit, sizeof(raw_limit));
+		}
+		for (uint32_t i = 0; i < 2 + 12; i++) {
+			idle &= report[i] == 0 || report[i] == 0xff;
+		}
+		if (memcmp(report, previous, sizeof(previous)) != 0) {
+			memcpy(previous, report, sizeof(previous));
+			if (!idle && raw_shown < raw_limit) {
+				const uint8_t *t = report + 2;
+
+				raw_shown++;
+				say("focaltech: raw %02x %02x | %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
+				    report[0], report[1], t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11]);
+			}
+		}
+	}
 	focaltech_report(report);
 }
 
@@ -1422,6 +1563,176 @@ bring_up(void)
 	return false;
 }
 
+/* ---- emerald: MediaTek SPI (spi-mt65xx.c, mt6789: enhance timing, FIFO of 32 bytes, polled) --------- */
+
+#define MSPI_CFG0               0x00            /* enhance timing: CS hold [15:0], CS setup [31:16] */
+#define MSPI_CFG1               0x04            /* CS idle [7:0], packet loop [15:8], packet length - 1 [25:16] */
+#define MSPI_TX_DATA            0x10
+#define MSPI_RX_DATA            0x14
+#define MSPI_CMD                0x18
+#define MSPI_STATUS0            0x1c            /* 1 finished, 2 paused; reading clears it */
+#define MSPI_PAD_SEL            0x24
+#define MSPI_CFG2               0x28            /* SCK high [15:0], low [31:16] */
+#define MSPI_CMD_ACT            (1u << 0)
+#define MSPI_CMD_RESUME         (1u << 1)
+#define MSPI_CMD_RST            (1u << 2)
+#define MSPI_CMD_PAUSE_EN       (1u << 4)       /* chip select stays low between FIFO loads */
+#define MSPI_CMD_DEASSERT       (1u << 5)
+#define MSPI_CMD_CPHA           (1u << 8)
+#define MSPI_CMD_CPOL           (1u << 9)
+#define MSPI_CMD_RX_DMA         (1u << 10)
+#define MSPI_CMD_TX_DMA         (1u << 11)
+#define MSPI_CMD_TXMSBF         (1u << 12)
+#define MSPI_CMD_RXMSBF         (1u << 13)
+#define MSPI_CMD_RX_ENDIAN      (1u << 14)
+#define MSPI_CMD_TX_ENDIAN      (1u << 15)
+#define MSPI_CMD_FINISH_IE      (1u << 16)
+#define MSPI_CMD_PAUSE_IE       (1u << 17)
+#define MSPI_FIFO               32
+#define MSPI_SOURCE_HZ          26000000        /* spi_sel on its first parent, the 26 MHz crystal */
+
+static unsigned mspi_timeouts;
+
+static void
+mspi_reset(void)
+{
+	wr(mtk_spi + MSPI_CMD, rd(mtk_spi + MSPI_CMD) | MSPI_CMD_RST);
+	wr(mtk_spi + MSPI_CMD, rd(mtk_spi + MSPI_CMD) & ~MSPI_CMD_RST);
+}
+
+static const char *
+mtk_spi_init(uint32_t hz)
+{
+	uint32_t div, sck, cs, cmd;
+
+	/* topckgen CLK_CFG_6: spi_sel [18:16] = 0 (26 MHz), its power-down bit 23 cleared; then the update bit */
+	wr(mtk_top + 0x78, 7u << 16 | 1u << 23);
+	wr(mtk_top + 0x04, 1u << 26);
+	/* infracfg_ao: the spi1 gate (clr 0xa8, status 0xac, bit 6) */
+	wr(mtk_infra + 0xa8, 1u << 6);
+	sleep_us(10);
+	say("touch: clocks: CLK_CFG_6 %#x, infra gates %#x (bit 6 = spi1 off)\n", rd(mtk_top + 0x70), rd(mtk_infra + 0xac));
+	if (rd(mtk_infra + 0xac) & (1u << 6)) {
+		return "the spi1 clock gate stays closed";
+	}
+
+	div = (MSPI_SOURCE_HZ + hz - 1) / hz;
+	sck = (div + 1) / 2;
+	if (sck < 1) {
+		sck = 1;
+	}
+	cs = sck * 2;
+	mspi_reset();
+	cmd = rd(mtk_spi + MSPI_CMD);
+	cmd &= ~(MSPI_CMD_CPHA | MSPI_CMD_CPOL | MSPI_CMD_RX_DMA | MSPI_CMD_TX_DMA | MSPI_CMD_RX_ENDIAN |
+	    MSPI_CMD_TX_ENDIAN | MSPI_CMD_DEASSERT | MSPI_CMD_PAUSE_EN);
+	cmd |= MSPI_CMD_TXMSBF | MSPI_CMD_RXMSBF | MSPI_CMD_FINISH_IE | MSPI_CMD_PAUSE_IE;  /* mode 0, MSB first */
+	wr(mtk_spi + MSPI_CMD, cmd);
+	wr(mtk_spi + MSPI_PAD_SEL, 0);                  /* mediatek,pad-select <0 ...>: chip select 0 */
+	wr(mtk_spi + MSPI_CFG2, (sck - 1) | (sck - 1) << 16);
+	wr(mtk_spi + MSPI_CFG0, (cs - 1) | (cs - 1) << 16);
+	wr(mtk_spi + MSPI_CFG1, (rd(mtk_spi + MSPI_CFG1) & ~0xffu) | ((cs - 1) & 0xff));
+	(void)rd(mtk_spi + MSPI_STATUS0);
+	say("touch: spi1 at %u Hz (26 MHz / %u); CMD %#x CFG0 %#x CFG1 %#x CFG2 %#x\n", MSPI_SOURCE_HZ / (2 * sck), 2 * sck,
+	    rd(mtk_spi + MSPI_CMD), rd(mtk_spi + MSPI_CFG0), rd(mtk_spi + MSPI_CFG1), rd(mtk_spi + MSPI_CFG2));
+	return NULL;
+}
+
+/* One transfer with chip select held low throughout: FIFO loads of up to 32 bytes, paused in between. */
+static bool
+mtk_spi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
+{
+	bool ok = true;
+
+	wr(mtk_spi + MSPI_CMD, rd(mtk_spi + MSPI_CMD) | MSPI_CMD_PAUSE_EN);
+	for (uint32_t done = 0; done < length && ok;) {
+		uint32_t chunk = length - done > MSPI_FIFO ? MSPI_FIFO : length - done;
+		uint32_t words = (chunk + 3) / 4, status = 0;
+		uint64_t until;
+
+		wr(mtk_spi + MSPI_CFG1, (rd(mtk_spi + MSPI_CFG1) & ~0x3ffff00u) | (chunk - 1) << 16);
+		for (uint32_t w = 0; w < words; w++) {
+			uint32_t v = 0;
+
+			for (uint32_t b = 0; b < 4 && 4 * w + b < chunk; b++) {
+				v |= (uint32_t)(tx ? tx[done + 4 * w + b] : 0) << (8 * b);
+			}
+			wr(mtk_spi + MSPI_TX_DATA, v);  /* this controller transmits on every transfer (must_tx) */
+		}
+		wr(mtk_spi + MSPI_CMD, rd(mtk_spi + MSPI_CMD) | (done == 0 ? MSPI_CMD_ACT : MSPI_CMD_RESUME));
+		nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &until);
+		until += mach_absolute_time();
+		while ((status = rd(mtk_spi + MSPI_STATUS0)) == 0 && mach_absolute_time() < until) {
+		}
+		if (status == 0) {
+			if (mspi_timeouts++ < 4) {
+				say("touch: spi1 transfer of %u bytes did not finish (CMD %#x CFG1 %#x)\n", chunk,
+				    rd(mtk_spi + MSPI_CMD), rd(mtk_spi + MSPI_CFG1));
+			}
+			ok = false;
+			break;
+		}
+		for (uint32_t w = 0; w < words; w++) {
+			uint32_t v = rd(mtk_spi + MSPI_RX_DATA);
+
+			for (uint32_t b = 0; b < 4 && 4 * w + b < chunk; b++) {
+				if (rx) {
+					rx[done + 4 * w + b] = (uint8_t)(v >> (8 * b));
+				}
+			}
+		}
+		done += chunk;
+	}
+	wr(mtk_spi + MSPI_CMD, rd(mtk_spi + MSPI_CMD) & ~MSPI_CMD_PAUSE_EN);
+	mspi_reset();                                   /* chip select goes high */
+	return ok;
+}
+
+static bool
+mtk_bring_up(void)
+{
+	uint32_t spi_hz = 2000000;
+	const char *problem;
+
+	mtk_gpio = ml_io_map(MTK_GPIO_PHYS, 0x1000);
+	mtk_top = ml_io_map(MTK_TOP_PHYS, 0x1000);
+	mtk_infra = ml_io_map(MTK_INFRA_PHYS, 0x1000);
+	mtk_spi = ml_io_map(MTK_SPI1_PHYS, 0x1000);
+	touch_chip = TOUCH_FOCALTECH;
+	focaltech_max_x = 17280;                        /* focaltech,display-coords: 1080 x 2400 at x16 */
+	focaltech_max_y = 38400;
+	say("touch: emerald: pins as found: modes %#x (34-39) %#x (8-15) %#x (152-159) %#x (48-55), int %u reset %u\n",
+	    rd(mtk_gpio + 0x340), rd(mtk_gpio + 0x310), rd(mtk_gpio + 0x430), rd(mtk_gpio + 0x360), gpio_get(PIN_INT),
+	    gpio_get(PIN_RESET));
+
+	/* power, in the vendor driver's order: reset low, I/O supply, then the analog supply */
+	gpio_output(PIN_RESET, false, 0, 0);
+	gpio_configure(PIN_INT, 0, 0, 0, false);
+	gpio_output(MTK_PIN_IOVDD, true, 0, 0);
+	sleep_ms(3);
+	gpio_output(PIN_AVDD, true, 0, 0);
+	sleep_ms(15);
+	for (unsigned pin = MTK_PIN_SPI_CLK; pin <= MTK_PIN_SPI_MISO; pin++) {
+		mtk_gpio_mode(pin, 1);
+	}
+	gpio_set(PIN_RESET, true);
+	sleep_ms(200);                                  /* the chip starts its firmware */
+
+	PE_parse_boot_argn("touch_spi_hz", &spi_hz, sizeof(spi_hz));
+	if (spi_hz < 100000 || spi_hz > 6000000) {      /* the device tree's spi-max-frequency is 6 MHz */
+		spi_hz = 2000000;
+	}
+	problem = mtk_spi_init(spi_hz);
+	if (problem != NULL) {
+		say("touch: %s\n", problem);
+		return false;
+	}
+	spi_transfer = mtk_spi_transfer;
+	say("touch: emerald: pins now: modes %#x (34-39), int %u reset %u\n", rd(mtk_gpio + 0x340), gpio_get(PIN_INT),
+	    gpio_get(PIN_RESET));
+	return chip_probe(true);
+}
+
 static uint64_t
 micros_now(void)
 {
@@ -1445,13 +1756,21 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	idle_looks = 80000 / poll_us;   /* a report read every 80 ms even with the line high, in case it is missed */
 
+	if (mtk) {
+		if (!mtk_bring_up()) {
+			say("touch: emerald: no FocalTech touch screen\n");
+			thread_terminate(current_thread());
+			return;
+		}
+	} else {
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
 	se = ml_io_map(SE_PHYS, SE_SIZE);
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
 	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+	}
 
-	if (!bring_up()) {
+	if (!mtk && !bring_up()) {
 		printf("goodix: no %s touch screen\n", chip_name());
 		thread_terminate(current_thread());
 		return;
@@ -1507,6 +1826,13 @@ hakios_goodix_init(void)
 
 	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) {
 		return;
+	}
+	if (enabled == 2) {
+		/* touchscreen=2: emerald (MediaTek MT6789): FocalTech on spi1, int 9, reset 152, avdd 53, iovdd 157 */
+		mtk = true;
+		pin_int = 9;
+		pin_reset = 152;
+		pin_avdd = 53;
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
 	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {

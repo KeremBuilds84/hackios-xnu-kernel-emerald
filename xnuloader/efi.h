@@ -22,6 +22,31 @@ typedef struct {
 	uint32_t a; uint16_t b; uint16_t c; uint8_t d[8];
 } efi_guid;
 
+struct efi_open_info {
+	void *agent, *controller;
+	uint32_t attributes, open_count;
+};
+#define EFI_OPEN_BY_DRIVER 0x10
+
+/* EFI_SD_MMC_PASS_THRU_PROTOCOL */
+struct sdmmc_cmd { uint16_t index; uint32_t arg; uint32_t type, resp_type; };
+struct sdmmc_status { uint32_t resp[4]; };
+struct sdmmc_packet {                  /* EFI_SD_MMC_PASS_THRU_COMMAND_PACKET: Timeout comes first */
+	uint64_t timeout;
+	struct sdmmc_cmd *cmd;
+	struct sdmmc_status *status;
+	void *in, *out;
+	uint32_t in_len, out_len;
+	uint64_t transaction_status;
+};
+struct efi_sdmmc_pt {
+	uint32_t io_align;
+	efi_status (EFIAPI *pass_thru)(struct efi_sdmmc_pt *self, uint8_t slot, struct sdmmc_packet *p, void *event);
+	void *get_next_slot, *build_device_path, *get_slot_number, *reset_device;
+};
+enum { SDMMC_BC, SDMMC_BCR, SDMMC_AC, SDMMC_ADTC };
+enum { SDMMC_R1, SDMMC_R1B, SDMMC_R2, SDMMC_R3, SDMMC_R4, SDMMC_R5, SDMMC_R5B, SDMMC_R6, SDMMC_R7 };
+
 typedef struct {
 	uint64_t signature; uint32_t revision; uint32_t header_size; uint32_t crc32; uint32_t reserved;
 } efi_table_header;
@@ -34,7 +59,7 @@ typedef struct efi_text_output {
 
 enum { EfiLoaderData = 2, EfiConventionalMemory = 7 };
 enum { AllocateAnyPages = 0, AllocateMaxAddress = 1, AllocateAddress = 2 };
-enum { ByProtocol = 2 };
+enum { AllHandles = 0, ByProtocol = 2 };
 
 typedef struct {
 	uint32_t type; uint32_t pad; uint64_t phys_start; uint64_t virt_start; uint64_t pages; uint64_t attribute;
@@ -60,7 +85,11 @@ typedef struct {
 	void *get_next_monotonic_count;
 	efi_status (EFIAPI *stall)(uint64_t microseconds);
 	efi_status (EFIAPI *set_watchdog_timer)(uint64_t timeout, uint64_t code, uint64_t size, char16 *data);
-	void *connect_controller, *disconnect_controller, *open_protocol, *close_protocol, *open_protocol_information;
+	efi_status (EFIAPI *connect_controller)(efi_handle controller, efi_handle *driver, void *remaining, uint8_t recursive);
+	efi_status (EFIAPI *disconnect_controller)(efi_handle controller, efi_handle driver, efi_handle child);
+	void *open_protocol, *close_protocol;
+	efi_status (EFIAPI *open_protocol_information)(efi_handle h, const efi_guid *guid, struct efi_open_info **info,
+	    uint64_t *count);
 	void *protocols_per_handle;
 	efi_status (EFIAPI *locate_handle_buffer)(int type, const efi_guid *guid, void *key, uint64_t *count, efi_handle **buf);
 	efi_status (EFIAPI *locate_protocol)(const efi_guid *guid, void *registration, void **iface);
@@ -256,6 +285,33 @@ typedef struct {
 #define EFI_BLOCK_IO2_GUID      { 0xa77b2472, 0xe282, 0x4e9f, { 0xa2, 0x45, 0xc2, 0xc0, 0xe2, 0x7b, 0xbc, 0xc1 } }
 #define EFI_DEVICE_PATH_GUID    { 0x09576e91, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
 #define EFI_PARTITION_INFO_GUID { 0x8cf2f62c, 0xbc9b, 0x4821, { 0x80, 0x8d, 0xec, 0x9e, 0xc4, 0x21, 0xa1, 0xa0 } }
+#define EFI_SIMPLE_FS_GUID      { 0x964e5b22, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+#define EFI_SD_MMC_PASS_THRU_GUID { 0x716ef0d9, 0xff83, 0x4f69, { 0x81, 0xe9, 0x51, 0x8b, 0xd3, 0x9a, 0x8e, 0x70 } }
+#define EFI_DRIVER_BINDING_GUID { 0x18a031ab, 0xb443, 0x4d1a, { 0xa5, 0xc0, 0x0c, 0x09, 0x26, 0x1e, 0x9f, 0x71 } }
+#define EFI_FILE_INFO_GUID      { 0x09576e92, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
+/* EFI_FILE_PROTOCOL / EFI_SIMPLE_FILE_SYSTEM_PROTOCOL: reading a file from a FAT volume (the microSD card) */
+typedef struct efi_file {
+	uint64_t revision;
+	efi_status (EFIAPI *open)(struct efi_file *self, struct efi_file **out, const char16 *name, uint64_t mode, uint64_t attrs);
+	efi_status (EFIAPI *close)(struct efi_file *self);
+	void *delete_;
+	efi_status (EFIAPI *read)(struct efi_file *self, uint64_t *size, void *buf);
+	void *write, *get_position, *set_position;
+	efi_status (EFIAPI *get_info)(struct efi_file *self, const efi_guid *type, uint64_t *size, void *buf);
+	void *set_info, *flush;
+} efi_file;
+typedef struct efi_simple_fs {
+	uint64_t revision;
+	efi_status (EFIAPI *open_volume)(struct efi_simple_fs *self, efi_file **root);
+} efi_simple_fs;
+typedef struct {
+	uint64_t size, file_size, physical_size;
+	uint8_t create_time[16], access_time[16], modify_time[16];
+	uint64_t attribute;
+	char16 name[];
+} efi_file_info;
+#define EFI_FILE_MODE_READ 1ULL
 #define QCOM_CHARGER_EX_GUID     { 0x6edc8a6d, 0x2663, 0x43cd, { 0x90, 0xff, 0x46, 0x21, 0xff, 0xd1, 0x0d, 0xf5 } }
 #define QCOM_CHARGER_GUID        { 0x21bfb78b, 0x02ea, 0x4ab7, { 0x99, 0x40, 0xb5, 0x8a, 0x2a, 0xd6, 0x58, 0x29 } }
 
