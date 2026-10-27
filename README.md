@@ -25,7 +25,8 @@ Only my code and my data:
 - the boot loader (`xnuloader/`), my programs and libraries (`userland/src/`), tools (`tools/`),
   build and run scripts;
 - `prebuilt/`: the kernel, loader and libraries built from this repository;
-- `devices/poco-x5-pro/`: what one phone needs (its UEFI port, device tree, firmware script).
+- `devices/poco-x5-pro/`: what one phone needs (its UEFI port, device tree, firmware script);
+  `devices/emerald/`: the second phone, the first MediaTek one.
 
 Not in the repository, never:
 
@@ -130,6 +131,7 @@ module, or the open lzfse library gets built). User space and the images: `REST=
 | `userland/` | my programs and libraries (`src/`), the image build, launchd jobs |
 | `sysimage/` | scripts that fetch and unpack the OS files from the IPSW (none of the files themselves) |
 | `devices/poco-x5-pro/` | one phone: its UEFI port, device tree, prebuilt UEFI images, firmware script, tools |
+| `devices/emerald/` | Redmi Note 13 Pro 4G (MediaTek Helio G99): its UEFI port, build and log scripts, status |
 | `tools/` | APFS, firmware, QMI tests, run scripts |
 | `qemu/` | running in QEMU |
 | `docs/` | `notes.md`: the detailed notes (Russian); `cellular.md`: cellular; `air.md`, `metal.md`: the GPU |
@@ -138,8 +140,15 @@ module, or the open lzfse library gets built). User space and the images: `REST=
 ## Devices
 
 The kernel, loader and user space are shared. Everything about one phone lives in
-`devices/<name>/`: its UEFI, device tree, firmware list and tools. Today there is one,
-`devices/poco-x5-pro/`, and its README is the map of what a port to another Qualcomm phone must bring.
+`devices/<name>/`: its UEFI, device tree, firmware list and tools. Today there are two:
+
+| Device | Directory | SoC | Status |
+|---|---|---|---|
+| POCO X5 Pro 5G (redwood) | `devices/poco-x5-pro/` | Qualcomm SM7325 | the reference port: display, touch, GPU, Wi-Fi, audio, modem |
+| Redmi Note 13 Pro 4G (emerald) | `devices/emerald/` | MediaTek Helio G99 (MT6789) | iOS from the microSD to SpringBoard; display, touch, power and volume keys, 7 cores |
+
+`devices/poco-x5-pro/README.md` is the map of what a port to another Qualcomm phone must bring;
+`devices/emerald/README.md` what a MediaTek one does (MSDC, PMIC wrapper, SPI, keypad).
 The phone's drivers are the files `xnu/files/bsd/dev/hakios.*.c`; the head of each says where its
 numbers came from.
 
