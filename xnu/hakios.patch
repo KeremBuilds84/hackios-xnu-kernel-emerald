@@ -65,7 +65,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 index 44274016a4cf..be702e28890d 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,6 +109,42 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -109,6 +109,43 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c optional monotonic
@@ -84,6 +84,7 @@ index 44274016a4cf..be702e28890d 100644
 +bsd/dev/hakios.cpufreq.c	standard
 +bsd/dev/hakios.adreno.c	standard
 +bsd/dev/hakios.mali.c	standard
++bsd/dev/hakios.connsys.c	standard
 +bsd/dev/hakios.audio.c		standard
 +bsd/dev/hakios.virtio_sound.c	standard
 +bsd/dev/hakios.speaker.c	standard

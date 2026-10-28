@@ -135,6 +135,13 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   clock_control, external_cg_control), then the Mali's L2/shader power-up, MMU, a first job. The
   user-space half is oosexgang/hakios-metal: its command queue/buffer and metallib layers carry over,
   its PM4 packets and msm DRM requests (Adreno) become Mali job chains and panfrost-style requests.
+- Wi-Fi/Bluetooth: CONNSYS soc2_2 (CONNAC 1.x) + MT6631 A-die; firmware t-neptune-sp-soc2_2-...-20240716
+  (`devices/emerald/pull-firmware.sh` puts the phone's /vendor/firmware in fw-emerald/: soc2_2_ram_mcu/wifi/bt
+  _1d_1/_1e_1_hdr.bin, WIFI_RAM_CODE_soc2_2_1d_1/1e_1.bin, WMT_SOC.cfg, wifi.cfg; root needed). Android:
+  wmt_drv + wlan_drv_gen4m_6789. Sources: github.com/xiaomi-mt6789-devs connectivity_common
+  (common_main/platform/mt6789*.c) and wlan_core_gen4m (chips/soc2_2x2). `connsys=N` in hakios.connsys.c:
+  step 1 reads VCN18/28/33 (PMIC 0x1c58, 0x1d88, 0x1d1c, 0x1d2a) and SPM CONN (PWR_STATUS bit 1,
+  CONN_PWR_CON 0x10006304); next, the power-on of consys_platform_spm_conn_ctrl_mt6789 and the patch.
 - The red "rdar:450255538" bar at the top of iOS: not found in our sources; look for it in the log.
 - Speed: software rendering (no Mali driver); fbscale=2, fb_filter=0, cpus=7 help; CPU frequency next.
 
