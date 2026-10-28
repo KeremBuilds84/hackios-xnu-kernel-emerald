@@ -31,8 +31,8 @@ for d in /vendor/etc/wifi /vendor/etc/firmware /odm/firmware; do
 done
 
 echo ">> with root: the device tree and NVRAM (Wi-Fi/Bluetooth calibration, MAC)"
-ROOTCMD='rm -rf /sdcard/emerald-fw; mkdir -p /sdcard/emerald-fw; cp /sys/firmware/fdt /sdcard/emerald-fw/emerald.dtb; tar -C /mnt/vendor/nvdata -cf /sdcard/emerald-fw/nvdata-aprdeb.tar APCFG/APRDEB 2>/dev/null; ls -la /mnt/vendor/nvdata/APCFG/APRDEB > /sdcard/emerald-fw/aprdeb.txt 2>&1'
-if adb shell su -c "'$ROOTCMD'" >/dev/null 2>&1 && adb shell ls /sdcard/emerald-fw/emerald.dtb >/dev/null 2>&1; then
+ROOTCMD='rm -rf /sdcard/emerald-fw; mkdir -p /sdcard/emerald-fw; cp /sys/firmware/fdt /sdcard/emerald-fw/emerald.dtb; tar -C /mnt/vendor/nvdata -cf /sdcard/emerald-fw/nvdata-aprdeb.tar APCFG/APRDEB 2>/dev/null; ls -la /mnt/vendor/nvdata/APCFG/APRDEB > /sdcard/emerald-fw/aprdeb.txt 2>&1; cp -r /vendor/firmware /sdcard/emerald-fw/vendor-firmware; chmod -R a+r /sdcard/emerald-fw'
+if adb shell su -c "'$ROOTCMD'" >/dev/null 2>&1 && adb shell ls /sdcard/emerald-fw/vendor-firmware >/dev/null 2>&1; then
 	:
 else
 	echo "   adb shell has no root. In Termux run:"
@@ -41,6 +41,12 @@ else
 fi
 rm -rf $OUT/root; adb pull /sdcard/emerald-fw $OUT/ >/dev/null 2>&1 && mv $OUT/emerald-fw $OUT/root && echo "   $(ls $OUT/root | tr '\n' ' ')" ||
 	echo "   nothing pulled (no root): the rest still helps"
+# /vendor/firmware as root copied it (its files are not readable to adb's own user)
+if [ -d $OUT/root/vendor-firmware ]; then
+	rm -rf $OUT/vendor-firmware && mv $OUT/root/vendor-firmware $OUT/vendor-firmware
+	echo "   /vendor/firmware through root: $(find $OUT/vendor-firmware -type f | wc -l) files"
+fi
+adb shell su -c "'rm -rf /sdcard/emerald-fw'" >/dev/null 2>&1 || adb shell rm -rf /sdcard/emerald-fw >/dev/null 2>&1
 
 echo ">> manifest"
 {
