@@ -127,6 +127,14 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   IDDIG/VBUSVALID/AVALID in U2PHYDTM1) and the MUSB soft-connect, enumeration on ep0; (3) bulk
   IN/OUT behind the same polled interface as Qualcomm's EFI_USB_DEVICE_PROTOCOL, so the loader's
   fastboot-protocol server and `xl` work unchanged (LK has no `fastboot boot`: the image stays flashed).
+- GPU (Mali-G57 MC2, Valhall JM, 0x13000000, IRQ SPI 396-400): `mali=N` in hakios.mali.c, step by step
+  as hakios.adreno.c went on the POCO. Steps 1-2 (reads): VGPU buck (PMIC 0x1508/0x1520/0x1526), SPM
+  PWR_STATUS 0x1000616c and MFG0..3_PWR_CON 0x10006308.., CLK_CFG_4, MFGPLL, then -- only if MFG0/MFG1
+  are on and BG3D (0x13fbf000 bit 0) runs -- GPU_ID and the present masks. Next (writes): the power-on
+  of emerald's own gpufreq driver (drivers/gpu/mediatek/gpufreq/v2/gpufreq_mt6789.c: mfg0..3_control,
+  clock_control, external_cg_control), then the Mali's L2/shader power-up, MMU, a first job. The
+  user-space half is oosexgang/hakios-metal: its command queue/buffer and metallib layers carry over,
+  its PM4 packets and msm DRM requests (Adreno) become Mali job chains and panfrost-style requests.
 - The red "rdar:450255538" bar at the top of iOS: not found in our sources; look for it in the log.
 - Speed: software rendering (no Mali driver); fbscale=2, fb_filter=0, cpus=7 help; CPU frequency next.
 

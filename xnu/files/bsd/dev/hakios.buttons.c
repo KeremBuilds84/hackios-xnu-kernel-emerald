@@ -577,12 +577,19 @@ mtk_wacs_wait(unsigned state)
 	return false;
 }
 
+/* one transfer at a time on WACS2: the buttons' thread and the GPU driver (hakios.mali.c) both read the PMIC */
+static LCK_MTX_DECLARE(mtk_pmic_lock, &spmi_lck_grp);
+
 static bool
 mtk_pmic_read(uint32_t address, uint16_t *value)
 {
 	uint64_t start = mach_absolute_time(), took;
 	bool ok = false;
 
+	lck_mtx_lock(&mtk_pmic_lock);
+	if (mtk_pwrap == 0) {
+		mtk_pwrap = ml_io_map(MTK_PWRAP_PHYS, MTK_PWRAP_SIZE);
+	}
 	bus.reads++;
 	if (WACS_STATE(rd(mtk_pwrap + PWRAP_WACS2_RDATA)) == WACS_WFVLDCLR) {
 		wr(mtk_pwrap + PWRAP_WACS2_VLDCLR, 1);  /* somebody's read left unfinished */
@@ -604,7 +611,17 @@ mtk_pmic_read(uint32_t address, uint16_t *value)
 	if (!ok) {
 		bus.failed++;
 	}
+	lck_mtx_unlock(&mtk_pmic_lock);
 	return ok;
+}
+
+/* for the other MediaTek drivers: a read of an MT6358/MT6366 register through the PMIC wrapper */
+bool hakios_mtk_pmic_read(uint32_t address, uint16_t *value);
+
+bool
+hakios_mtk_pmic_read(uint32_t address, uint16_t *value)
+{
+	return mtk_pmic_read(address, value);
 }
 
 static void
@@ -615,7 +632,6 @@ mtk_buttons_thread(__unused void *parameter, __unused wait_result_t result)
 
 	PE_parse_boot_argn("buttons_raw", &raw_limit, sizeof(raw_limit));
 	printf("buttons: emerald: PMIC wrapper at %#lx, keypad at %#lx\n", MTK_PWRAP_PHYS, MTK_KP_PHYS);
-	mtk_pwrap = ml_io_map(MTK_PWRAP_PHYS, MTK_PWRAP_SIZE);
 	mtk_kp = ml_io_map(MTK_KP_PHYS, MTK_KP_SIZE);
 	printf("buttons: keypad: status %#x, mem1 %#x, debounce %#x, sel %#x, enable %#x\n", rd(mtk_kp + KP_STA) & 0xffff,
 	    rd(mtk_kp + KP_MEM1) & 0xffff, rd(mtk_kp + KP_DEBOUNCE) & 0xffff, rd(mtk_kp + KP_SEL) & 0xffff,
