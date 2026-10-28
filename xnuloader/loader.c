@@ -2370,7 +2370,7 @@ note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t se
  * kernel's log keeps the start of the boot and then a ring that iOS fills in seconds, and its whole
  * log reaches us only if it comes back -- not after Power + Volume down.
  */
-static const char *const tap_words[] = { "focaltech:", "touch:", "goodix:", "buttons:", "cpufreq:", "mali:", "connsys:", "rdar", "panic", "sample type 1 ", "sample type 3 " };
+static const char *const tap_words[] = { "focaltech:", "touch:", "goodix:", "buttons:", "cpufreq:", "mali:", "connsys:", "usb:", "rdar", "panic", "sample type 1 ", "sample type 3 " };
 
 static void
 tap_kernel_log(const struct kernel_live *live, uint64_t slide)
@@ -3185,39 +3185,6 @@ mtk_reset_report(void)
 #define OVL_L_PITCH(n)  (0x0044 + 0x20 * (n))
 #define OVL_L_ADDR(n)   (0x0f40 + 0x20 * (n))
 #define OVL_CON_AEN     (1u << 8)
-
-/*
- * emerald: how the bootloader left the USB block, before anything of ours touches it -- the first step
- * toward a USB link like the POCO's (xl). MT6789's port is a MediaTek MUSB ("mt6789-usb20", 0x11200000)
- * behind a T-PHY v2 (0x11f40000). Reads only, and the controller's own registers only when its clock
- * gate (infracfg_ao 0x10001000 + 0xAC, bit 1) says it runs: a read of a block without its clock can hang
- * the bus.
- */
-static void
-mtk_usb_report(void)
-{
-	volatile uint8_t *musb = (volatile uint8_t *)(uintptr_t)0x11200000;
-	uint32_t gates = *(volatile uint32_t *)(uintptr_t)(0x10001000 + 0xAC);
-	uint32_t cfg9 = *(volatile uint32_t *)(uintptr_t)(0x10000000 + 0xA0);
-	uint32_t pll0 = *(volatile uint32_t *)(uintptr_t)(0x1000C000 + 0x3C4);
-	uint32_t pll2 = *(volatile uint32_t *)(uintptr_t)(0x1000C000 + 0x3CC);
-	uint32_t dtm0 = *(volatile uint32_t *)(uintptr_t)(0x11f40000 + 0x300 + 0x068);
-	uint32_t dtm1 = *(volatile uint32_t *)(uintptr_t)(0x11f40000 + 0x300 + 0x06C);
-
-	if (PLAT == NULL || PLAT->mtk_msdc_sd == 0) {
-		return;
-	}
-	print("usb: infra gates %x (ssusb %s), CLK_CFG_9 %x (usb_sel %d, off %d), USBPLL con0 %x con2 %x\n",
-	    (uint64_t)gates, (gates & 2) ? "gated" : "running", (uint64_t)cfg9, (uint64_t)((cfg9 >> 24) & 3),
-	    (uint64_t)((cfg9 >> 31) & 1), (uint64_t)pll0, (uint64_t)pll2);
-	print("usb: phy U2PHYDTM0 %x, U2PHYDTM1 %x\n", (uint64_t)dtm0, (uint64_t)dtm1);
-	if (gates & 2) {
-		print("usb: controller clock off: its registers left unread\n");
-		return;
-	}
-	print("usb: musb FADDR %x POWER %x DEVCTL %x INTRUSBE %x TESTMODE %x\n", (uint64_t)musb[0x00], (uint64_t)musb[0x01],
-	    (uint64_t)musb[0x60], (uint64_t)musb[0x0B], (uint64_t)musb[0x0F]);
-}
 
 static void
 mtk_display_opaque(void)
@@ -4979,7 +4946,6 @@ efi_main(efi_handle image, efi_system_table *st)
 		screen_quiet = 1;
 		mtk_reset_report();
 		mtk_display_opaque();
-		mtk_usb_report();
 	}
 
 	install_exception_hook();

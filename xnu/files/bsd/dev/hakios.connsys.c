@@ -96,12 +96,52 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/*
+ * Boot-arg usbprobe=1: how the bootloader left the USB block -- the first step toward a USB link like the
+ * POCO's (xl). A MediaTek MUSB ("mt6789-usb20", 0x11200000) behind a T-PHY v2 (0x11f40000, U2 bank
+ * +0x300). Reads only, and the controller's own registers only when its clock gate (infracfg_ao 0x10001000
+ * + 0xAC, bit 1) says it runs. (In the loader this was a synchronous exception at its start: UEFI's page
+ * tables on emerald do not map these blocks. The kernel maps what it reads.)
+ */
+static void
+usb_probe(void)
+{
+	vm_offset_t infra = ml_io_map(0x10001000, 0x1000), top = ml_io_map(0x10000000, 0x1000);
+	vm_offset_t apmixed = ml_io_map(0x1000C000, 0x1000), phy = ml_io_map(0x11f40000, 0x1000), musb;
+	uint32_t gates = *(volatile uint32_t *)(infra + 0xAC), cfg9 = *(volatile uint32_t *)(top + 0xA0);
+
+	say("usb: infra gates %#x (ssusb %s), CLK_CFG_9 %#x (usb_sel %u, off %u), USBPLL con0 %#x con2 %#x\n", gates,
+	    (gates & 2) ? "gated" : "running", cfg9, (cfg9 >> 24) & 3, (cfg9 >> 31) & 1,
+	    *(volatile uint32_t *)(apmixed + 0x3C4), *(volatile uint32_t *)(apmixed + 0x3CC));
+	say("usb: phy U2PHYDTM0 %#x, U2PHYDTM1 %#x\n", *(volatile uint32_t *)(phy + 0x300 + 0x068),
+	    *(volatile uint32_t *)(phy + 0x300 + 0x06C));
+	if (gates & 2) {
+		say("usb: controller clock off: its registers left unread\n");
+		return;
+	}
+	musb = ml_io_map(0x11200000, 0x1000);
+	say("usb: musb FADDR %#x POWER %#x DEVCTL %#x INTRUSBE %#x TESTMODE %#x\n", *(volatile uint8_t *)(musb + 0x00),
+	    *(volatile uint8_t *)(musb + 0x01), *(volatile uint8_t *)(musb + 0x60), *(volatile uint8_t *)(musb + 0x0B),
+	    *(volatile uint8_t *)(musb + 0x0F));
+}
+
+static void
+usb_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	usb_probe();
+	thread_terminate(current_thread());
+}
+
 void
 hakios_connsys_init(void)
 {
-	uint32_t steps = 0;
+	uint32_t steps = 0, probe = 0;
 	thread_t thread;
 
+	if (PE_parse_boot_argn("usbprobe", &probe, sizeof(probe)) && probe != 0 &&
+	    kernel_thread_start(usb_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
 	if (!PE_parse_boot_argn("connsys", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}

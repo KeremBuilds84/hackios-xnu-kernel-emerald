@@ -123,7 +123,7 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   simple to drive polled) behind a T-PHY v2 (0x11f40000, U2 bank +0x300). Clocks: infracfg_ao 0xAC
   bit 1 (ifrao_ssusb), topckgen CLK_CFG_9 [25:24] usb_sel, apmixed USBPLL 0x3C4..0x3CC. References:
   drivers/misc/mediatek/usb20 and drivers/phy/mediatek/phy-mtk-tphy.c of the emerald kernel. Plan:
-  (1) the loader reports how LK left the block (done: "usb:" lines); (2) PHY to device mode (force
+  (1) the kernel reports how LK left the block (usbprobe=1, "usb:" lines; in the loader this faulted: UEFI does not map these blocks); (2) PHY to device mode (force
   IDDIG/VBUSVALID/AVALID in U2PHYDTM1) and the MUSB soft-connect, enumeration on ep0; (3) bulk
   IN/OUT behind the same polled interface as Qualcomm's EFI_USB_DEVICE_PROTOCOL, so the loader's
   fastboot-protocol server and `xl` work unchanged (LK has no `fastboot boot`: the image stays flashed).
