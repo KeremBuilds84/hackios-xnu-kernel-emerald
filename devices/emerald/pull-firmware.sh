@@ -17,10 +17,13 @@ mkdir -p $OUT/etc
 adb get-state >/dev/null || { echo "pull-firmware.sh: no phone on adb"; exit 1; }
 
 echo ">> /vendor/firmware"
-adb pull /vendor/firmware $OUT/vendor-firmware >/dev/null 2>&1 ||
-	adb pull /vendor/firmware $OUT/ >/dev/null 2>&1
-[ -d $OUT/firmware ] && mv $OUT/firmware $OUT/vendor-firmware
-echo "   $(find $OUT/vendor-firmware -type f 2>/dev/null | wc -l) files"
+# file by file: a pull of the whole directory stops at the first file it may not read, and leaves nothing
+mkdir -p $OUT/vendor-firmware
+failed=0
+for f in $(adb shell 'ls /vendor/firmware' | tr -d '\r'); do
+	adb pull "/vendor/firmware/$f" $OUT/vendor-firmware/ >/dev/null 2>&1 || failed=$((failed + 1))
+done
+echo "   $(find $OUT/vendor-firmware -type f | wc -l) files, $failed not readable without root"
 
 echo ">> /vendor/etc/wifi, /vendor/etc/firmware, /odm/firmware"
 for d in /vendor/etc/wifi /vendor/etc/firmware /odm/firmware; do
