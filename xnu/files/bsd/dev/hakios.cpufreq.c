@@ -655,16 +655,67 @@ mtk_csram_dump(void)
 	}
 }
 
+/*
+ * Boot-arg mtk_cpu_max=1: each cluster to its top frequency through the CPU DVFS hardware, the way Linux's
+ * drivers/cpufreq/mediatek-cpufreq-hw.c drives it on this SoC (emerald's DT: "mediatek,cpufreq-hw",
+ * performance domains at CSRAM + 0x10 for the A55s and + 0x130 for the A76s): ENABLE (+0x84) = 1, wait for
+ * HW_STATE (+0x8c) bit 0, then PERF_STATE (+0x88) = 0, the first row of the domain's table (+0x0, MHz in
+ * bits 11:0) -- 2000 MHz for the A55s, 2200 for the A76s. Measured before: the bootloader leaves the A55s
+ * enabled at row 0 and the A76s not enabled, at row 10 (1200 MHz).
+ */
+#define MTK_DOMAIN_LITTLE       0x010
+#define MTK_DOMAIN_BIG          0x130
+#define MTK_DVFS_ENABLE         0x84
+#define MTK_DVFS_PERF_STATE     0x88
+#define MTK_DVFS_HW_STATE       0x8c
+
+static void
+mtk_domain_max(vm_offset_t csram, uint32_t domain, const char *name)
+{
+	volatile uint32_t *d = (volatile uint32_t *)(csram + domain);
+	uint32_t i;
+
+	tell("cpufreq: %s: enable %u, row %u (%u MHz), hw state %#x; asking for row 0 (%u MHz)\n", name,
+	    d[MTK_DVFS_ENABLE / 4], d[MTK_DVFS_PERF_STATE / 4], d[MIN(d[MTK_DVFS_PERF_STATE / 4], 31u)] & 0xfff,
+	    d[MTK_DVFS_HW_STATE / 4], d[0] & 0xfff);
+	if ((d[0] & 0xfff) == 0) {
+		tell("cpufreq: %s: no table: left alone\n", name);
+		return;
+	}
+	d[MTK_DVFS_ENABLE / 4] = 1;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (i = 0; i < 300 && (d[MTK_DVFS_HW_STATE / 4] & 1) == 0; i++) {
+		delay(1000);
+	}
+	if ((d[MTK_DVFS_HW_STATE / 4] & 1) == 0) {
+		tell("cpufreq: %s: the DVFS hardware did not say enabled (hw state %#x): left as it was\n", name,
+		    d[MTK_DVFS_HW_STATE / 4]);
+		return;
+	}
+	d[MTK_DVFS_PERF_STATE / 4] = 0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	delay(5000);
+	tell("cpufreq: %s: now enable %u, row %u, hw state %#x\n", name, d[MTK_DVFS_ENABLE / 4],
+	    d[MTK_DVFS_PERF_STATE / 4], d[MTK_DVFS_HW_STATE / 4]);
+}
+
 static void
 mtk_cpufreq_thread(void *arg, wait_result_t wr __unused)
 {
-	uint32_t mode = (uint32_t)(uintptr_t)arg;
+	uint32_t mode = (uint32_t)(uintptr_t)arg, max = 0;
 	uint32_t threads = MIN(ml_get_topology_info()->num_cpus, MTK_FREQ_THREADS);
 
 	delay_for_interval(3000, NSEC_PER_MSEC);
 	mtk_freq_measure("3 s after start", threads);
 	if (mode >= 2) {
 		mtk_csram_dump();
+	}
+	if (PE_parse_boot_argn("mtk_cpu_max", &max, sizeof(max)) && max != 0) {
+		vm_offset_t csram = ml_io_map(MTK_CSRAM_PHYS, MTK_CSRAM_SIZE);
+
+		mtk_domain_max(csram, MTK_DOMAIN_LITTLE, "A55s");
+		mtk_domain_max(csram, MTK_DOMAIN_BIG, "A76s");
+		mtk_freq_measure("after asking for the top rows", threads);
 	}
 	delay_for_interval(60000, NSEC_PER_MSEC);
 	mtk_freq_measure("a minute later", threads);

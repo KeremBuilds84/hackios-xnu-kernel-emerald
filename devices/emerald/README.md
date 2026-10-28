@@ -143,6 +143,9 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   step 1 reads VCN18/28/33 (PMIC 0x1c58, 0x1d88, 0x1d1c, 0x1d2a) and SPM CONN (PWR_STATUS bit 1,
   CONN_PWR_CON 0x10006304); next, the power-on of consys_platform_spm_conn_ctrl_mt6789 and the patch.
 - The red "rdar:450255538" bar at the top of iOS: not found in our sources; look for it in the log.
-- Speed: software rendering (no Mali driver); fbscale=2, fb_filter=0, cpus=7 help; CPU frequency next.
+- Speed: software rendering (no Mali driver); fbscale=2, fb_filter=0, cpus=7 help. Measured 2026-10-28
+  (mtk_cpufreq=2): the A55s at 2000 MHz (their top), the A76s at 1200 (top 2200): the bootloader leaves the
+  A76 DVFS domain (CSRAM 0x11bd30, mediatek-cpufreq-hw layout) not enabled, at row 10. mtk_cpu_max=1 enables
+  it and asks for row 0. CSRAM tables: MHz in bits 11:0 of each row (A55 2000.., A76 2200.., CCI).
 
 - Logs: `devices/emerald/log.sh` after a run (phone in fastboot).
