@@ -212,6 +212,12 @@ hakios_input_init(void)
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
+	} else if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-touch") == NULL) {
+		/*
+		 * The same device under its name from before the rename (redwood -> hakios): system images
+		 * built before it open /dev/redwood-touch, and without it they had no touch and no keys.
+		 */
+		printf("hakios-touch: cannot create /dev/redwood-touch\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	hakios_cpufreq_init();
