@@ -146,7 +146,10 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   for screen" (Apple developer forums, thread 807280). It came with fbscale=2: the iPhone X's 375 x 812 points
   at 2x is a screen no iPhone has. fbscale=2 is out of the default arguments (2026-10-28) to confirm; with
   the A76s at 2200 MHz 3x may be fast enough. To keep 2x: a hook in the new userland choosing the iPhone X's
-  provider for that screen.
+  provider for that screen. Done (2026-10-28): userland/src/inject_screen.c (libhakios.screen.dylib) in every
+  program in an application bundle -- the kernel's library insertion takes the NAME "*.app" for that --
+  wraps UIKit's provider-for-screen class methods and answers the iPhone X's (_UIStatusBarVisualProvider_Split58)
+  where they answer none; only with fbscale=2. Needs root.apfs rebuilt (userland/build.sh) and copied to the card.
 - Speed: software rendering (no Mali driver); fbscale=2, fb_filter=0, cpus=7 help. Measured 2026-10-28
   (mtk_cpufreq=2): the A55s at 2000 MHz (their top), the A76s at 1200 (top 2200): the bootloader leaves the
   A76 DVFS domain (CSRAM 0x11bd30, mediatek-cpufreq-hw layout) not enabled, at row 10. mtk_cpu_max=1 enables

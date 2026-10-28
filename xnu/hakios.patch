@@ -62,7 +62,7 @@ index a4d25040f38f..aad72993d139 100644
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..be702e28890d 100644
+index 44274016a4cf..a24ccd17f7dc 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -109,6 +109,43 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
@@ -109,7 +109,7 @@ index 44274016a4cf..be702e28890d 100644
  bsd/dev/dev_perfmon.c optional config_perfmon
  
  bsd/libkern/crc32.c			standard
-@@ -155,6 +190,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +192,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -124,7 +124,7 @@ index 44274016a4cf..be702e28890d 100644
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -361,6 +404,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +406,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -132,7 +132,7 @@ index 44274016a4cf..be702e28890d 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -383,6 +427,7 @@ bsd/kern/kern_debug.c			standard
+@@ -383,6 +429,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -414,7 +414,7 @@ index 95192dd62449..b00da803b5b4 100644
  
  	/*
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 1d71c66629fb..1d5025f32b88 100644
+index 1d71c66629fb..61fb7d38e962 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -1157,6 +1157,9 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
@@ -607,7 +607,7 @@ index 1d71c66629fb..1d5025f32b88 100644
  	ret = persona_proc_adopt(p, persona, cred);
  
  	kauth_cred_unref(&cred);
-@@ -5586,10 +5685,75 @@ bad:
+@@ -5586,10 +5685,82 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -620,6 +620,8 @@ index 1d71c66629fb..1d5025f32b88 100644
 + * our window-server library and the tweak loader. launchd refuses to pass DYLD_ variables
 + * from a job description, which is why the kernel adds this one. Set once by our init (from
 + * etc/inject.conf) before it hands over to launchd.
++ * The NAME "*.app" stands for every program inside an application bundle (its path has ".app/":
++ * the applications, SpringBoard): code that UIKit runs in each of them, such as the status bar.
 + */
 +static char exec_inject_conf[512];
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
@@ -637,6 +639,8 @@ index 1d71c66629fb..1d5025f32b88 100644
 +	}
 +	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
 +	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++	/* the path exec_save_path() put first in the strings: "executable_path=/.../X.app/X" */
++	bool in_app = imgp->ip_strings != NULL && strnstr(imgp->ip_strings, ".app/", MAXPATHLEN + 32) != NULL;
 +	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
 +	while (*p != 0) {
 +		const char *library;
@@ -661,6 +665,9 @@ index 1d71c66629fb..1d5025f32b88 100644
 +			    strncmp(word, name, namelen) == 0) {
 +				matched = true;         /* this group names this program; its library is added once */
 +			}
++			if (!matched && in_app && liblen != 0 && (size_t)(p - word) == 5 && strncmp(word, "*.app", 5) == 0) {
++				matched = true;         /* "*.app": every program in an application bundle */
++			}
 +		}
 +		if (matched && liblen != 0 && used + 1 + liblen < size) {
 +			if (any) {
@@ -683,7 +690,7 @@ index 1d71c66629fb..1d5025f32b88 100644
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
-@@ -5759,6 +5923,33 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5759,6 +5930,33 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -717,7 +724,7 @@ index 1d71c66629fb..1d5025f32b88 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -6636,7 +6827,23 @@ handle_mac_transition:
+@@ -6636,7 +6834,23 @@ handle_mac_transition:
  	}
  
  	/* Update the process' identity version and set the security token */
@@ -742,7 +749,7 @@ index 1d71c66629fb..1d5025f32b88 100644
  	task_set_uniqueid(task);
  	set_security_token_task_internal(p, task);
  
-@@ -7538,6 +7745,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7538,6 +7752,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
