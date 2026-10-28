@@ -598,13 +598,26 @@ mtk_freq_thread(void *arg, wait_result_t wr __unused)
 	os_atomic_inc(&mtk_freq.ready, relaxed);
 	while (!os_atomic_load(&mtk_freq.go, acquire)) {
 	}
-	/* the best of five: an interrupt in the middle of one makes it read slow, never fast */
+	/*
+	 * The best of five: an interrupt in the middle of one makes it read slow, never fast. Each counts only
+	 * if the thread stayed on one core through it (it did not, once: two "A55s" read 2200 MHz).
+	 */
+	uint32_t core = 0xff;
+
 	for (int i = 0; i < 5; i++) {
+		uint32_t before = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
 		uint32_t mhz = mtk_add_chain_mhz();
 
+		if (((uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff) != before) {
+			continue;
+		}
+		if (core != 0xff && before != core) {
+			best = 0;               /* moved between two measurements: start over on this core */
+		}
+		core = before;
 		best = mhz > best ? mhz : best;
 	}
-	mtk_freq.core[index] = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
+	mtk_freq.core[index] = core;
 	mtk_freq.mhz[index] = best;
 	os_atomic_inc(&mtk_freq.done, release);
 }
