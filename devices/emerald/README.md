@@ -127,6 +127,9 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   IDDIG/VBUSVALID/AVALID in U2PHYDTM1) and the MUSB soft-connect, enumeration on ep0; (3) bulk
   IN/OUT behind the same polled interface as Qualcomm's EFI_USB_DEVICE_PROTOCOL, so the loader's
   fastboot-protocol server and `xl` work unchanged (LK has no `fastboot boot`: the image stays flashed).
+- 2026-10-28 22:50: one run hung right after MFG1's bus protection was released (the log stops there, the
+  SoC with it); three runs before went through all seven steps. mali=N is out of the default arguments until
+  that is understood: a GPU test is its own run, not every boot's.
 - GPU (Mali-G57 MC2, Valhall JM, 0x13000000, IRQ SPI 396-400): `mali=N` in hakios.mali.c, step by step
   as hakios.adreno.c went on the POCO. Steps 1-2 (reads): VGPU buck (PMIC 0x1508/0x1520/0x1526), SPM
   PWR_STATUS 0x1000616c and MFG0..3_PWR_CON 0x10006308.., CLK_CFG_4, MFGPLL, then -- only if MFG0/MFG1
