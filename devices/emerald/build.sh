@@ -42,7 +42,7 @@ if ! skip boot; then
 	# one-shot: loader, kernel and arguments together; the loader runs the kernel for DEFAULT_SECS
 	# (iOS from the microSD), copies the log into ramoops, then resets
 	python3 xnuloader/mkpayload.py -o out/emerald-payload.bin loader.efi=$L kernel=$K \
-		--cmdline "loader_return_after=$DEFAULT_SECS epoch=$(date +%s) $BOOTARGS" ${SWEEP:+--sweep} > /dev/null
+		--cmdline "loader_return_after=$DEFAULT_SECS epoch=$(date +%s) ${VERBOSE:+-v }$BOOTARGS" ${SWEEP:+--sweep} > /dev/null
 	FD_BASE=$FD_BASE FD_SIZE=$FD_SIZE PAYLOAD_BASE=$PAYLOAD_BASE UEFI_FD=$UEFI_FD DTB=$DTB UEFI_TARGET=$UEFI_TARGET \
 		BOOT_HEADER=$BOOT_HEADER APPEND_DTB=$APPEND_DTB BOOT_OS_VERSION=$BOOT_OS_VERSION \
 		BOOT_OS_PATCH_LEVEL=$BOOT_OS_PATCH_LEVEL python3 mkxnuimg.py -p out/emerald-payload.bin -o out/emerald-boot.img
