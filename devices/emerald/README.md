@@ -129,7 +129,10 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   fastboot-protocol server and `xl` work unchanged (LK has no `fastboot boot`: the image stays flashed).
 - 2026-10-28 22:50: one run hung right after MFG1's bus protection was released (the log stops there, the
   SoC with it); three runs before went through all seven steps. mali=N is out of the default arguments until
-  that is understood: a GPU test is its own run, not every boot's.
+  that is understood: a GPU test is its own run, not every boot's. Both hanging runs had a system.apfs on the
+  card whose contents were damaged (the same size, another SHA-256; found 23:10): a panic in launchd's exec
+  stops every core, the Mali thread with it, which would look the same in the log. mali=7 back in (2026-10-29)
+  with a verified image to tell the two apart.
 - GPU (Mali-G57 MC2, Valhall JM, 0x13000000, IRQ SPI 396-400): `mali=N` in hakios.mali.c, step by step
   as hakios.adreno.c went on the POCO. Steps 1-2 (reads): VGPU buck (PMIC 0x1508/0x1520/0x1526), SPM
   PWR_STATUS 0x1000616c and MFG0..3_PWR_CON 0x10006308.., CLK_CFG_4, MFGPLL, then -- only if MFG0/MFG1
