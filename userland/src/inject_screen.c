@@ -12,7 +12,7 @@
  * something only with fbscale=2 among the boot-args, and only where UIKit is: there the class methods of
  * UIKit's provider classes that answer "which provider for this screen" (a selector with "ForScreen" in
  * it that returns a class) are wrapped, and where they answer none, the iPhone X's provider
- * (_UIStatusBarVisualProvider_Split58) is the answer. Which methods it wrapped, it says on the console.
+ * (_UIStatusBarVisualProvider_Split1125 in iOS 16, Split58 before) is the answer. Which methods it wrapped, it says on the console.
  */
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -82,7 +82,8 @@ wrap_class_methods(const char *class_name)
 		wrapped[wrapped_count].selector = selector;
 		wrapped[wrapped_count].original = method_setImplementation(methods[i], (IMP)provider_for_screen);
 		wrapped_count++;
-		snprintf(line, sizeof(line), "+[%s %s] wrapped: no provider becomes the iPhone X's", class_name, name);
+		snprintf(line, sizeof(line), "+[%s %s] wrapped: no provider becomes %s", class_name, name,
+		    class_getName(fallback));
 		say(line);
 	}
 	free(methods);
@@ -104,12 +105,24 @@ screen_init(void)
 		return;         /* no UIKit in this program */
 	}
 	say("loaded, fbscale=2: looking for UIKit's status bar providers");
-	fallback = objc_getClass("_UIStatusBarVisualProvider_Split58");
+	/*
+	 * The iPhone X's provider: _UIStatusBarVisualProvider_Split58 in older UIKits, Split1125 (its width in
+	 * pixels) in iOS 16's. Not the first "Split" there is: _UIStatusBarVisualProvider_Split is the abstract
+	 * base of them all and lays nothing out -- an empty status bar.
+	 */
+	static const char *const preferred[] = {
+		"_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split58",
+		"_UIStatusBarVisualProvider_Split1170", "_UIStatusBarVisualProvider_Split828",
+		"_UIStatusBarVisualProvider_Phone",
+	};
+	char line[200];
+
+	for (unsigned i = 0; i < sizeof(preferred) / sizeof(preferred[0]) && fallback == Nil; i++) {
+		fallback = objc_getClass(preferred[i]);
+	}
 	if (fallback == Nil) {
-		/* the iPhone X's provider under another name in this UIKit: say which of them there are */
 		unsigned count = 0;
 		Class *classes = objc_copyClassList(&count);
-		char line[200];
 
 		for (unsigned i = 0; i < count; i++) {
 			const char *name = class_getName(classes[i]);
@@ -117,17 +130,14 @@ screen_init(void)
 			if (strncmp(name, "_UIStatusBarVisualProvider", 26) == 0) {
 				snprintf(line, sizeof(line), "there is %s", name);
 				say(line);
-				if (fallback == Nil && strstr(name, "Split") != NULL) {
-					fallback = classes[i];
-				}
 			}
 		}
 		free(classes);
-		if (fallback == Nil) {
-			say("no _UIStatusBarVisualProvider_Split58 nor another Split one: the red bar stays");
-			return;
-		}
+		say("none of the iPhone providers (Split1125, Split58, Split1170, Split828, Phone): the red bar stays");
+		return;
 	}
+	snprintf(line, sizeof(line), "the provider for this screen: %s", class_getName(fallback));
+	say(line);
 	wrap_class_methods("_UIStatusBarVisualProvider_iOS");
 	wrap_class_methods("UIStatusBar_Modern");
 	wrap_class_methods("_UIStatusBarVisualProvider");
