@@ -20,8 +20,13 @@
  *              FW version. Nothing behind 0x18000000 is read unless every ack and protection said so:
  *              a read into a block that is off can hang the bus. The CPU stays in reset.
  *
- * Next: the A-die's pins (consys_set_if_pinmux), EMI remapping for the shared memory, the A-die id over
- * its SPI, the CPU let go (it goes to "cos_idle_loop": 0x18002600 = 0x1d1e); then the patch
+ *   3  writes  the rest of mtk_wcn_consys_hw_reg_ctrl() up to the CPU: CONNSYS's EMI window onto the 5 MB LK
+ *              reserved for it (0x7d000000, its core-dump area zeroed), the A-die interface pins, EMI hardware
+ *              mode, the BT and Wi-Fi EMI entry addresses, the XO control, "the A-die is an MT6631", the bus
+ *              time-out, the memory power-down delay; then the CPU's reset let go, and COM_REG0 polled for
+ *              0x1d1e: the ROM in its idle loop ("cos_idle_loop"), ready for the patch.
+ *
+ * Next: the patch
  * (soc2_2_ram_mcu_1?_1_hdr.bin) and the Wi-Fi RAM code (soc2_2_ram_wifi / WIFI_RAM_CODE_soc2_2_1?_1),
  * "1d" or "1e" by the chip's hardware version, from the phone's own /vendor/firmware
  * (devices/emerald/pull-firmware.sh).
@@ -144,6 +149,15 @@ clear_bits(vm_offset_t address, uint32_t bits)
 #define VCN28_EN                0x1d88
 #define VCN28_HW0_OP_EN         0x1d8a
 #define VCN28_HW0_OP_CFG        0x1d90
+#define VCN28_OP_EN_SET         0x1d8c
+#define VCN28_OP_EN_CLR         0x1d8e
+
+/*
+ * WMT_SOC.cfg's co_clock_flag (low four bits): whether the A-die's clock is the PMIC's 26 MHz shared
+ * ("co-clock") or a TCXO of its own. On mt6789 the platform's own answer is 0 (consys_co_clock_type());
+ * boot-arg connsys_coclock=1 for a phone whose WMT_SOC.cfg says 1.
+ */
+static uint32_t coclock;
 
 static void
 connsys_supplies_on(void)
@@ -164,9 +178,18 @@ connsys_supplies_on(void)
 	pmic_write(VCN33_EN_0, 1);
 	pmic_write(VCN33_OP_EN, 3);
 	pmic_write(VCN33_HW0_OP_CFG, 2);
-	/* consys_hw_vcn28_ctrl(): HW0_OP_EN and SW op, HW0_OP_CFG 0; and the regulator's enable (CON0 bit 0) */
-	pmic_write(VCN28_HW0_OP_EN, 3);
-	pmic_write(VCN28_HW0_OP_CFG, 0);
+	if (coclock) {
+		/* co-clock: consys_vcn28_hw_mode_ctrl(DISABLE), VCN28 on for the efuse only */
+		pmic_write(VCN28_OP_EN_CLR, 1);
+		pmic_write(VCN28_HW0_OP_CFG, 0);
+	} else {
+		/* not: consys_vcn28_hw_mode_ctrl(ENABLE), then consys_hw_vcn28_ctrl(ENABLE): HW0_OP_EN and SW op */
+		pmic_write(VCN28_OP_EN_SET, 1);
+		pmic_write(VCN28_HW0_OP_CFG, 0);
+		pmic_write(VCN28_HW0_OP_EN, 3);
+		pmic_write(VCN28_HW0_OP_CFG, 0);
+	}
+	/* the regulator's enable (CON0 bit 0; mtk_wcn_consys_hw_efuse_paldo_ctrl() wants it either way) */
 	pmic_write(VCN28_EN, (uint16_t)(pmic_value(VCN28_EN) | 1));
 	delay(150);
 	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
@@ -177,7 +200,7 @@ connsys_supplies_on(void)
 	}
 }
 
-static void
+static bool
 connsys_power_on(vm_offset_t spm)
 {
 	vm_offset_t rgu = ml_io_map(TOP_RGU_PHYS, 0x100), infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000);
@@ -228,7 +251,7 @@ connsys_power_on(vm_offset_t spm)
 	}
 	if (!ack1 || !ack2 || !protections) {
 		say("connsys: the domain did not come up as it should: nothing of CONNSYS itself is read\n");
-		return;
+		return false;
 	}
 
 	{
@@ -247,7 +270,113 @@ connsys_power_on(vm_offset_t spm)
 		    id == CONN_HW_VER ? "as expected" : "expected 0x100c0000", tries,
 		    *(volatile uint32_t *)(misc + 0x1c) & 0xf, *(volatile uint32_t *)(mcu + 0x0),
 		    *(volatile uint32_t *)(mcu + 0x4));
+		return id == CONN_HW_VER;
 	}
+}
+
+/* ---- step 3: CONNSYS's CPU let go, to its ROM's idle loop ------------------------------------------- */
+
+#define GPIO_PHYS               0x10005000UL
+#define GPIO_MODE22             0x460           /* GPIO 176-183: the D-die / A-die interface */
+#define GPIO_MODE23             0x470           /* GPIO 184-191 */
+#define IOCFG_RT_PHYS           0x11ea0000UL
+#define IOCFG_RT_DRV_CFG1       0x10
+#define INFRA_EMI_MAPPING       0x380           /* [19:0] CONNSYS's EMI window, physical address >> 16 */
+#define INFRA_PERI_MAPPING      0x388
+#define CONN_TOP_MISC_ON_PHYS   0x180c1000UL
+#define MISC_ON_RSV             0x130           /* bit 8: the A-die is an MT6631 (primary) */
+#define MISC_ON_EMI_SLPPROT_EN  0x168
+#define MISC_ON_OSC_CTL         0x200
+#define MISC_ON_OSC_CTL_2       0x204
+#define MISC_ON_RC_OSC_CTL_0    0x240
+#define CONN_RGU_ON_PHYS        0x180c0000UL
+#define RGU_ON_MCUSYS_DLY_CHAIN 0x284
+#define CONN_HIF_ON_PHYS        0x18007000UL
+#define HIF_ON_CFG_RSV          0x1c            /* bit 7: the CPU's software reset, host side (1 = let go) */
+#define HIF_ON_CPUPCR           0x104
+#define MCU_BUSHANGCR           0x440
+#define MCU_BT_EMI_ENTRY        0x504
+#define MCU_WF_EMI_ENTRY        0x508
+#define MCU_COM_REG0            0x600           /* 0x1d1e: the ROM is in its idle loop */
+#define MCU_DEBUG_16C           0x16c
+
+/* the EMI LK reserved for CONNSYS (emi-addr / emi-size of its node in the phone's device tree), "ConSys EMI"
+ * in emeraldPkg's memory map: Reserved there, so not the kernel's */
+#define CONSYS_EMI_PHYS         0x7d000000UL
+#define CONSYS_EMI_SIZE         0x500000UL
+#define CONSYS_EMI_COREDUMP     0x88000UL
+#define CONSYS_EMI_COREDUMP_LEN 0xc8000UL
+
+static inline void
+write_mask(vm_offset_t address, uint32_t value, uint32_t mask)
+{
+	*(volatile uint32_t *)address = (*(volatile uint32_t *)address & ~mask) | (value & mask);
+}
+
+static void
+connsys_start_cpu(vm_offset_t spm __unused)
+{
+	vm_offset_t infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000), rgu = ml_io_map(TOP_RGU_PHYS, 0x100);
+	vm_offset_t gpio = ml_io_map(GPIO_PHYS, 0x1000), iocfg = ml_io_map(IOCFG_RT_PHYS, 0x1000);
+	vm_offset_t misc_on = ml_io_map(CONN_TOP_MISC_ON_PHYS, 0x1000), rgu_on = ml_io_map(CONN_RGU_ON_PHYS, 0x1000);
+	vm_offset_t hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000), mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000);
+	vm_offset_t emi = ml_io_map(CONSYS_EMI_PHYS, CONSYS_EMI_SIZE);
+	uint32_t idle = 0;
+	unsigned looks = 0;
+
+	say("connsys: step 3: the EMI window, the A-die's pins, the CPU let go (co-clock %u)\n", coclock);
+
+	/* consys_emi_set_remapping_reg(): CONNSYS's 0xf0000000 window onto the EMI LK reserved, and its peripheral one */
+	write_mask(infra + INFRA_EMI_MAPPING, (uint32_t)(CONSYS_EMI_PHYS >> 16), 0xfffff);
+	write_mask(infra + INFRA_PERI_MAPPING, 0x10003000u >> 16, 0xfffff);
+	/* consys_reset_emi_coredump(): its core-dump area zeroed (word by word: this is device memory here) */
+	for (vm_offset_t a = emi + CONSYS_EMI_COREDUMP; a < emi + CONSYS_EMI_COREDUMP + CONSYS_EMI_COREDUMP_LEN; a += 4) {
+		*(volatile uint32_t *)a = 0;
+	}
+	say("connsys: EMI window %#x (%#lx, %lu KB), peripheral window %#x\n",
+	    *(volatile uint32_t *)(infra + INFRA_EMI_MAPPING), CONSYS_EMI_PHYS, CONSYS_EMI_SIZE / 1024,
+	    *(volatile uint32_t *)(infra + INFRA_PERI_MAPPING));
+
+	/* consys_set_if_pinmux_mt6789_gen(1): the D-die / A-die interface pins to mode 1, its SPI's driving */
+	write_mask(gpio + GPIO_MODE22, 0x11111110, 0x77777770);
+	write_mask(gpio + GPIO_MODE23, 0x11, 0x77);
+	write_mask(iocfg + IOCFG_RT_DRV_CFG1, 0x9048, 0x3ffffff8);
+	say("connsys: pins: GPIO_MODE22 %#x, MODE23 %#x, IOCFG_RT DRV_CFG1 %#x\n", *(volatile uint32_t *)(gpio + GPIO_MODE22),
+	    *(volatile uint32_t *)(gpio + GPIO_MODE23), *(volatile uint32_t *)(iocfg + IOCFG_RT_DRV_CFG1));
+
+	/* consys_set_access_emi_hw_mode_mt6789_gen() */
+	set_bits(misc_on + MISC_ON_EMI_SLPPROT_EN, 1u << 0);
+	/* consys_emi_entry_address_mt6789_gen() */
+	*(volatile uint32_t *)(mcu + MCU_BT_EMI_ENTRY) = 0xf0170000;
+	*(volatile uint32_t *)(mcu + MCU_WF_EMI_ENTRY) = 0xf02a0000;
+	/* consys_set_xo_osc_ctrl_mt6789_gen(), RC mode off (consys_is_rc_mode_enable_mt6789() = 0) */
+	clear_bits(misc_on + MISC_ON_RC_OSC_CTL_0, 1u << 7);
+	if (coclock) {
+		write_mask(misc_on + MISC_ON_OSC_CTL_2, 0x600, 0xff00);
+		write_mask(misc_on + MISC_ON_OSC_CTL, 0x708, 0xffff);
+		clear_bits(misc_on + MISC_ON_OSC_CTL_2, 1u << 0);
+	}
+	/* consys_identify_adie_mt6789_gen(): an MT6631 */
+	set_bits(misc_on + MISC_ON_RSV, 1u << 8);
+	/* consys_bus_timeout_config_mt6789_gen(), consys_set_mcu_mem_pdn_delay_mt6789_gen() */
+	*(volatile uint32_t *)(mcu + MCU_BUSHANGCR) = 0x90000002;
+	write_mask(rgu_on + RGU_ON_MCUSYS_DLY_CHAIN, 0x40000, 0xf0000);
+
+	/* consys_hw_reset_bit_set_mt6789_gen(0): the CPU's software reset let go, at the RGU and at the host CSR */
+	write_mask(rgu + RGU_WDT_SWSYSRST, 0x88000000, 0xff001000);
+	set_bits(hif_on + HIF_ON_CFG_RSV, 1u << 7);
+
+	/* consys_polling_goto_idle_mt6789_gen(): up to 40 looks 5 ms apart */
+	while (looks++ <= 40) {
+		idle = *(volatile uint32_t *)(mcu + MCU_COM_REG0);
+		if (idle == 0x1d1e) {
+			break;
+		}
+		delay(5000);
+	}
+	say("connsys: COM_REG0 %#x (%s after %u look(s)); 0x1800216c %#x, CPU PC %#x\n", idle,
+	    idle == 0x1d1e ? "the ROM is in its idle loop" : "NOT the idle loop, expected 0x1d1e", looks,
+	    *(volatile uint32_t *)(mcu + MCU_DEBUG_16C), *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR));
 }
 
 static void
@@ -279,8 +408,17 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		say("connsys: stopping after step 1 (connsys=%u): the power-on is connsys=2\n", steps);
 		thread_terminate(current_thread());
 	}
-	connsys_power_on(spm);
-	say("connsys: stopping after step 2 (connsys=%u)\n", steps);
+	PE_parse_boot_argn("connsys_coclock", &coclock, sizeof(coclock));
+	if (!connsys_power_on(spm)) {
+		say("connsys: stopping: the power-on did not end as it should\n");
+		thread_terminate(current_thread());
+	}
+	if (steps < 3) {
+		say("connsys: stopping after step 2 (connsys=%u): the CPU is let go with connsys=3\n", steps);
+		thread_terminate(current_thread());
+	}
+	connsys_start_cpu(spm);
+	say("connsys: stopping after step 3 (connsys=%u)\n", steps);
 	thread_terminate(current_thread());
 }
 
