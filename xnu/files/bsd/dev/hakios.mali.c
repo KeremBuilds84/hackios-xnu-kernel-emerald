@@ -400,7 +400,7 @@ mali_address_space(vm_offset_t mali)
  * JOB_IRQ_RAWSTAT (bit `slot` done, bit 16 + `slot` failed), and stopped hard if it never ends.
  */
 static void
-mali_first_job(vm_offset_t mali)
+mali_job(vm_offset_t mali, uint32_t type, unsigned word, uint32_t value, const char *what)
 {
 	volatile uint32_t *header = (volatile uint32_t *)job_page, *target = (volatile uint32_t *)test_page;
 	vm_offset_t js = mali + JS_BASE(JOB_SLOT), as = mali + AS_BASE(0);
@@ -411,17 +411,17 @@ mali_first_job(vm_offset_t mali)
 		say("mali: no address space (step 7): no job\n");
 		return;
 	}
-	before = target[WRITE_WORD];
+	before = target[word];
 	memset((void *)job_page, 0, 4096);
 	header[4] = (JOB_TYPE_WRITE_VALUE << 1) | (1u << 16);         /* type, index 1 */
-	job_page[4] = TEST_VA + 4 * WRITE_WORD;                        /* payload: the address */
-	header[10] = WRITE_VALUE_IMMEDIATE32;                          /* ... the type */
-	job_page[6] = WRITE_MAGIC;                                     /* ... the value */
+	job_page[4] = TEST_VA + 4 * word;                        /* payload: the address */
+	header[10] = type;                          /* ... the type */
+	job_page[6] = value;                                     /* ... the value */
 	to_memory(job_page, 4096);
 	to_memory(test_page, 4096);
 	wr(mali + JOB_IRQ_CLEAR, 0xffffffff);
-	say("mali: job at GPU %#llx: header %08x %08x %08x %08x %08x %08x; word %u of the test page is %#x before\n",
-	    JOB_VA, header[0], header[1], header[4], header[5], header[8], header[10], WRITE_WORD, before);
+	say("mali: %s: job at GPU %#llx: header %08x %08x %08x %08x %08x %08x; word %u of the test page is %#x before\n",
+	    what, JOB_VA, header[0], header[1], header[4], header[5], header[8], header[10], word, before);
 	wr(js + JS_HEAD_NEXT_LO, (uint32_t)JOB_VA);
 	wr(js + JS_HEAD_NEXT_HI, (uint32_t)(JOB_VA >> 32));
 	wr(js + JS_AFFINITY_NEXT_LO, rd(mali + SHADER_PRESENT_LO));
@@ -447,12 +447,26 @@ mali_first_job(vm_offset_t mali)
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	to_memory(job_page, 64);
-	say("mali: job %s in %u us: JOB_IRQ_RAWSTAT %#x, JS_STATUS %#x, the header's exception status %#x; MMU raw "
-	    "interrupts %#x, AS0 fault %#x\n", (raw & (1u << JOB_SLOT)) ? "done" : (raw & (1u << (16 + JOB_SLOT))) ?
+	say("mali: %s: %s in %u us: JOB_IRQ_RAWSTAT %#x, JS_STATUS %#x, the header's exception status %#x; MMU raw "
+	    "interrupts %#x, AS0 fault %#x\n", what, (raw & (1u << JOB_SLOT)) ? "done" : (raw & (1u << (16 + JOB_SLOT))) ?
 	    "FAILED" : "not ended", t, raw, rd(js + JS_STATUS), header[0], rd(mali + MMU_IRQ_RAWSTAT), rd(as + AS_FAULTSTATUS));
-	say("mali: word %u of the test page: %#x (%s); the word before it %#x\n", WRITE_WORD, target[WRITE_WORD],
-	    target[WRITE_WORD] == WRITE_MAGIC ? "THE GPU WROTE IT" : "not what the job wrote", target[WRITE_WORD - 1]);
+	say("mali: %s: words %u..%u of the test page now %#x %#x %#x %#x (it was to write %#x at word %u)\n", what,
+	    word - 1, word + 2, target[word - 1], target[word], target[word + 1], target[word + 2], value, word);
 	wr(mali + JOB_IRQ_CLEAR, 0xffffffff);
+}
+
+/*
+ * Three WRITE_VALUE jobs, one after another, each at its own word of the test page: type 3 (zero: Mesa's
+ * MALI_SET_VALUE_ZERO, the one value of this enum Mesa's older headers name), 6 (immediate 32-bit, by the
+ * genxml enum) and 7 (immediate 64-bit). Run on 2026-10-29, type 6 ended "done" (header status 1) and its
+ * word stayed as it was: these tell a wrong enum from a write that does not reach memory.
+ */
+static void
+mali_first_job(vm_offset_t mali)
+{
+	mali_job(mali, 3, 300, 0, "zero (type 3)");
+	mali_job(mali, 6, 256, WRITE_MAGIC, "immediate 32 (type 6)");
+	mali_job(mali, 7, 320, WRITE_MAGIC, "immediate 64 (type 7)");
 }
 
 static void
