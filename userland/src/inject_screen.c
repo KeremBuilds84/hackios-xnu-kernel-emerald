@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #define MAX_WRAPPED 8
@@ -99,9 +100,33 @@ screen_init(void)
 	    (at != args && at[-1] != ' ')) {
 		return;
 	}
+	if (objc_getClass("UIScreen") == Nil) {
+		return;         /* no UIKit in this program */
+	}
+	say("loaded, fbscale=2: looking for UIKit's status bar providers");
 	fallback = objc_getClass("_UIStatusBarVisualProvider_Split58");
 	if (fallback == Nil) {
-		return;         /* no UIKit in this program, or not the UIKit this was written for */
+		/* the iPhone X's provider under another name in this UIKit: say which of them there are */
+		unsigned count = 0;
+		Class *classes = objc_copyClassList(&count);
+		char line[200];
+
+		for (unsigned i = 0; i < count; i++) {
+			const char *name = class_getName(classes[i]);
+
+			if (strncmp(name, "_UIStatusBarVisualProvider", 26) == 0) {
+				snprintf(line, sizeof(line), "there is %s", name);
+				say(line);
+				if (fallback == Nil && strstr(name, "Split") != NULL) {
+					fallback = classes[i];
+				}
+			}
+		}
+		free(classes);
+		if (fallback == Nil) {
+			say("no _UIStatusBarVisualProvider_Split58 nor another Split one: the red bar stays");
+			return;
+		}
 	}
 	wrap_class_methods("_UIStatusBarVisualProvider_iOS");
 	wrap_class_methods("UIStatusBar_Modern");
