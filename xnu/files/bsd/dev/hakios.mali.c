@@ -18,7 +18,9 @@
  *   6  writes  the Mali's own: soft reset, interrupts masked (polled), L2, shader cores, tiler on
  *   7  writes  address space 0 of its MMU: AArch64 4K tables of ours mapping one test page, uncached
  *
- * Then: a first job (step 8) that reads or writes the test page.
+ *   8  writes  the first job: a WRITE_VALUE job writing a word into the test page through the MMU
+ *
+ * Then: a compute job with a shader (the hakios-metal side's first step on this GPU).
  * After that, the user-space side: hakios-metal's GPU-independent layers (command queue and buffers,
  * metallib) over a Mali backend in place of its Adreno PM4 one.
  *
@@ -137,7 +139,32 @@ rd(vm_offset_t address)
 #define PTE_AF                  (1ull << 10)
 #define PTE_AP_UNPRIV           (1ull << 6)
 #define PTE_SH_OUTER            (2ull << 8)
-#define TEST_VA                 0x1000000ull    /* step 7: one page there */
+#define TEST_VA                 0x1000000ull    /* step 7: one page there ("MALI" words, step 8's target) */
+#define JOB_VA                  (TEST_VA + 0x1000)      /* ... and step 8's job descriptor in the next */
+
+static uint64_t *test_page, *job_page;          /* this processor's view of the two */
+
+/* the job manager (Linux panfrost_job.c / panfrost-regs.h; Mesa genxml v9 for the descriptor) */
+#define JOB_IRQ_RAWSTAT         0x1000
+#define JS_BASE(n)              (0x1800 + 0x80 * (n))
+#define JS_HEAD_LO              0x00
+#define JS_STATUS               0x24
+#define JS_HEAD_NEXT_LO         0x40
+#define JS_HEAD_NEXT_HI         0x44
+#define JS_AFFINITY_NEXT_LO     0x50
+#define JS_AFFINITY_NEXT_HI     0x54
+#define JS_CONFIG_NEXT          0x58
+#define JS_COMMAND_NEXT         0x60
+#define JS_COMMAND              0x20
+#define JS_COMMAND_START        1
+#define JS_COMMAND_HARD_STOP    3
+/* address space 0, thread priority 8, caches cleaned and invalidated before and after */
+#define JS_CONFIG_VALUE         (0u | (3u << 8) | (3u << 12) | (8u << 16))
+#define JOB_SLOT                1               /* panfrost's for everything but fragment jobs */
+#define JOB_TYPE_WRITE_VALUE    2
+#define WRITE_VALUE_IMMEDIATE32 6
+#define WRITE_MAGIC             0xc0ffee57u
+#define WRITE_WORD              256             /* the 32-bit word of the test page it is written to */
 
 #define VGPU_EN                 0x1508
 #define VGPU_STATUS             0x1520
@@ -320,10 +347,11 @@ static bool
 mali_address_space(vm_offset_t mali)
 {
 	uint64_t *l0 = mali_table(), *l1 = mali_table(), *l2 = mali_table(), *l3 = mali_table(), *page = mali_table();
+	uint64_t *job = mali_table();
 	vm_offset_t as = mali + AS_BASE(0);
 	uint64_t root;
 
-	if (l0 == NULL || l1 == NULL || l2 == NULL || l3 == NULL || page == NULL) {
+	if (l0 == NULL || l1 == NULL || l2 == NULL || l3 == NULL || page == NULL || job == NULL) {
 		say("mali: no memory for the tables\n");
 		return false;
 	}
@@ -334,6 +362,10 @@ mali_address_space(vm_offset_t mali)
 	l1[(TEST_VA >> 30) & 511] = kvtophys((vm_offset_t)l2) | PTE_VALID_TABLE;
 	l2[(TEST_VA >> 21) & 511] = kvtophys((vm_offset_t)l3) | PTE_VALID_TABLE;
 	l3[(TEST_VA >> 12) & 511] = kvtophys((vm_offset_t)page) | PTE_VALID_TABLE | PTE_AF | PTE_AP_UNPRIV | PTE_SH_OUTER;
+	l3[(JOB_VA >> 12) & 511] = kvtophys((vm_offset_t)job) | PTE_VALID_TABLE | PTE_AF | PTE_AP_UNPRIV | PTE_SH_OUTER;
+	to_memory(job, 4096);
+	test_page = page;
+	job_page = job;
 	to_memory(l0, 4096);
 	to_memory(l1, 4096);
 	to_memory(l2, 4096);
@@ -357,6 +389,70 @@ mali_address_space(vm_offset_t mali)
 	    rd(as + AS_MEMATTR_LO), rd(as + AS_TRANSCFG_LO), rd(as + AS_STATUS), rd(as + AS_FAULTSTATUS),
 	    rd(mali + MMU_IRQ_RAWSTAT));
 	return true;
+}
+
+/*
+ * Step 8, the first job: one WRITE_VALUE job (job type 2) that writes WRITE_MAGIC into the test page through
+ * address space 0 -- the job manager, the MMU's translation and the GPU's way to memory, all at once, and
+ * nothing of a shader. The descriptor (Mesa genxml v9): a 32-byte job header (type in bits 7:1 of word 4,
+ * index 1 in its bits 31:16, no next job), then the payload: the address, the type (immediate 32-bit),
+ * the value. Submitted as panfrost_job_hw_submit() does, on slot 1, affinity every shader core; waited for in
+ * JOB_IRQ_RAWSTAT (bit `slot` done, bit 16 + `slot` failed), and stopped hard if it never ends.
+ */
+static void
+mali_first_job(vm_offset_t mali)
+{
+	volatile uint32_t *header = (volatile uint32_t *)job_page, *target = (volatile uint32_t *)test_page;
+	vm_offset_t js = mali + JS_BASE(JOB_SLOT), as = mali + AS_BASE(0);
+	uint32_t raw = 0, before;
+	unsigned t;
+
+	if (job_page == NULL || test_page == NULL) {
+		say("mali: no address space (step 7): no job\n");
+		return;
+	}
+	before = target[WRITE_WORD];
+	memset((void *)job_page, 0, 4096);
+	header[4] = (JOB_TYPE_WRITE_VALUE << 1) | (1u << 16);         /* type, index 1 */
+	job_page[4] = TEST_VA + 4 * WRITE_WORD;                        /* payload: the address */
+	header[10] = WRITE_VALUE_IMMEDIATE32;                          /* ... the type */
+	job_page[6] = WRITE_MAGIC;                                     /* ... the value */
+	to_memory(job_page, 4096);
+	to_memory(test_page, 4096);
+	wr(mali + JOB_IRQ_CLEAR, 0xffffffff);
+	say("mali: job at GPU %#llx: header %08x %08x %08x %08x %08x %08x; word %u of the test page is %#x before\n",
+	    JOB_VA, header[0], header[1], header[4], header[5], header[8], header[10], WRITE_WORD, before);
+	wr(js + JS_HEAD_NEXT_LO, (uint32_t)JOB_VA);
+	wr(js + JS_HEAD_NEXT_HI, (uint32_t)(JOB_VA >> 32));
+	wr(js + JS_AFFINITY_NEXT_LO, rd(mali + SHADER_PRESENT_LO));
+	wr(js + JS_AFFINITY_NEXT_HI, 0);
+	wr(js + JS_CONFIG_NEXT, JS_CONFIG_VALUE);
+	wr(js + JS_COMMAND_NEXT, JS_COMMAND_START);
+	for (t = 0; t < 100000; t += 10) {
+		raw = rd(mali + JOB_IRQ_RAWSTAT);
+		if (raw & ((1u << JOB_SLOT) | (1u << (16 + JOB_SLOT)))) {
+			break;
+		}
+		delay(10);
+	}
+	if ((raw & ((1u << JOB_SLOT) | (1u << (16 + JOB_SLOT)))) == 0) {
+		say("mali: the job did not end in 100 ms (JS_STATUS %#x, head %#x): stopped hard\n", rd(js + JS_STATUS),
+		    rd(js + JS_HEAD_LO));
+		wr(js + JS_COMMAND, JS_COMMAND_HARD_STOP);
+		delay(1000);
+	}
+	/* the page is read where the GPU wrote it, not from this processor's cache */
+	for (uintptr_t line = (uintptr_t)test_page; line < (uintptr_t)test_page + 4096; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	to_memory(job_page, 64);
+	say("mali: job %s in %u us: JOB_IRQ_RAWSTAT %#x, JS_STATUS %#x, the header's exception status %#x; MMU raw "
+	    "interrupts %#x, AS0 fault %#x\n", (raw & (1u << JOB_SLOT)) ? "done" : (raw & (1u << (16 + JOB_SLOT))) ?
+	    "FAILED" : "not ended", t, raw, rd(js + JS_STATUS), header[0], rd(mali + MMU_IRQ_RAWSTAT), rd(as + AS_FAULTSTATUS));
+	say("mali: word %u of the test page: %#x (%s); the word before it %#x\n", WRITE_WORD, target[WRITE_WORD],
+	    target[WRITE_WORD] == WRITE_MAGIC ? "THE GPU WROTE IT" : "not what the job wrote", target[WRITE_WORD - 1]);
+	wr(mali + JOB_IRQ_CLEAR, 0xffffffff);
 }
 
 static void
@@ -486,7 +582,12 @@ mali_thread(void *parameter, __unused wait_result_t result)
 	}
 
 	say("mali: step 7: address space 0 of the GPU's MMU, one test page mapped\n");
-	mali_address_space(ml_io_map(MALI_PHYS, MALI_SIZE));
+	if (!mali_address_space(ml_io_map(MALI_PHYS, MALI_SIZE)) || steps < 8) {
+		goto out;
+	}
+
+	say("mali: step 8: the first job, a WRITE_VALUE into the test page\n");
+	mali_first_job(ml_io_map(MALI_PHYS, MALI_SIZE));
 out:
 	say("mali: stopping (mali=%u)\n", steps);
 	thread_terminate(current_thread());
