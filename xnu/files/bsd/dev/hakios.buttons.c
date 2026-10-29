@@ -544,7 +544,9 @@ out:
  */
 #define MTK_PWRAP_PHYS          0x10026000UL
 #define MTK_PWRAP_SIZE          0x1000UL
-#define PWRAP_WACS2_CMD         0x880
+#define PWRAP_WACS2_CMD         0x880           /* a read: the address; a write: bit 29 and the address */
+#define PWRAP_SWINF2_WDATA      0x884           /* the data of a write, [15:0] */
+#define PWRAP_WACS2_WRITE       (1u << 29)
 #define PWRAP_WACS2_VLDCLR      0x8a4
 #define PWRAP_WACS2_RDATA       0x8a8           /* [3:1] the state of the channel */
 #define PWRAP_SWINF2_RDATA      0x894           /* the data read, [15:0] */
@@ -613,6 +615,40 @@ mtk_pmic_read(uint32_t address, uint16_t *value)
 	}
 	lck_mtx_unlock(&mtk_pmic_lock);
 	return ok;
+}
+
+/*
+ * A write, as Linux's pwrap_write16() for a wrapper with an arbiter (mt6789: PWRAP_CAP_ARB): the data
+ * into SWINF_2_WDATA, then bit 29 and the address into the command. A write leaves nothing to clear.
+ */
+static bool
+mtk_pmic_write(uint32_t address, uint16_t value)
+{
+	bool ok = false;
+
+	lck_mtx_lock(&mtk_pmic_lock);
+	if (mtk_pwrap == 0) {
+		mtk_pwrap = ml_io_map(MTK_PWRAP_PHYS, MTK_PWRAP_SIZE);
+	}
+	if (WACS_STATE(rd(mtk_pwrap + PWRAP_WACS2_RDATA)) == WACS_WFVLDCLR) {
+		wr(mtk_pwrap + PWRAP_WACS2_VLDCLR, 1);
+	}
+	if (mtk_wacs_wait(WACS_IDLE)) {
+		wr(mtk_pwrap + PWRAP_SWINF2_WDATA, value);
+		wr(mtk_pwrap + PWRAP_WACS2_CMD, PWRAP_WACS2_WRITE | address);
+		ok = mtk_wacs_wait(WACS_IDLE);
+	}
+	lck_mtx_unlock(&mtk_pmic_lock);
+	return ok;
+}
+
+/* for the other MediaTek drivers: a write of an MT6358/MT6366 register (hakios.connsys.c: its supplies) */
+bool hakios_mtk_pmic_write(uint32_t address, uint16_t value);
+
+bool
+hakios_mtk_pmic_write(uint32_t address, uint16_t value)
+{
+	return mtk_pmic_write(address, value);
 }
 
 /* for the other MediaTek drivers: a read of an MT6358/MT6366 register through the PMIC wrapper */
