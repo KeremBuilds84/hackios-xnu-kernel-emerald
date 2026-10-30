@@ -707,18 +707,36 @@ wmt_command(const char *what, const uint8_t *command, unsigned length, const uin
 
 	snprintf(line, sizeof(line), "%s:", what);
 	/*
-	 * One try, as WMT does it (wmt_core_rx: 2 s, then the power-on fails and is done again from the start). Sent
-	 * again in place, as it was here first (the Infinix's 5 tries): run of 31 October 02:10 -- the first read not
-	 * answered in 1 s, the second answered, and after that CONNSYS answered nothing more (STP defaults: 5 x none);
-	 * the same in the run of 01:37. Now a command not answered is the end of this attempt (connsys_thread: the
-	 * CPU reset and everything from step 3 done again).
+	 * Runs of 31 October: the first command after the ROM's idle loop is sometimes not answered at all (02:40: not
+	 * in 2 s, nor after CONNSYS's CPU was reset and started again, three times); sent again it is (01:37, 02:10).
+	 * Those two sent it again with the next sequence number, 1 -- and after that CONNSYS answered nothing more.
+	 * stp_core.c's mandatory mode sends every frame with sequence 0 (stp_send now does too), so a frame sent again
+	 * here is the same frame: up to 5 times, 2 s each (WMT_LIB_RX_TIMEOUT). If it took more than one, whatever
+	 * else comes in the next 2 s (a late answer to an earlier copy) is read and left out, so that the next
+	 * command's answer is its own. In full mode one try: STP's own acks and resends are the firmware's business.
 	 */
-	for (unsigned try = 0; try < 1; try++) {
+	unsigned tries = 0;
+
+	for (unsigned try = 0; try < (stp_full ? 1 : 5); try++) {
+		tries++;
 		stp_send(command, length);
 		if ((got = stp_receive(answer, sizeof(answer), line, sizeof(line))) >= 0) {
 			break;
 		}
 		strlcat(line, " .", sizeof(line));
+	}
+	if (got >= 0 && tries > 1) {
+		uint8_t late[40];
+		unsigned extra = 0;
+
+		while (stp_receive(late, sizeof(late), line, sizeof(line)) >= 0) {
+			extra++;
+		}
+		if (extra != 0) {
+			size_t at = strlen(line);
+
+			snprintf(line + at, sizeof(line) - at, " [%u late answer(s) left out]", extra);
+		}
 	}
 	used = strlen(line);
 	if (got < 0) {
@@ -1645,21 +1663,6 @@ connsys_wmt(uint32_t steps)
 	return true;
 }
 
-/*
- * The power-on done again, as WMT does it when wmt_core_stp_init fails: here not the whole domain off and on, but
- * CONNSYS's CPU put back in its software reset (consys_hw_reset_bit_set(1), and the host side's too), BTIF's FIFOs
- * cleared, and step 3 from the start -- the firmware copied in again, the CPU let go to its ROM's idle loop.
- */
-static void
-connsys_cpu_reset(void)
-{
-	vm_offset_t rgu = ml_io_map(TOP_RGU_PHYS, 0x100), hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000);
-
-	write_mask(rgu + RGU_WDT_SWSYSRST, 0x88001000, 0xff001000);
-	clear_bits(hif_on + HIF_ON_CFG_RSV, 1u << 7);
-	delay(10000);
-}
-
 static void
 connsys_thread(void *parameter, __unused wait_result_t result)
 {
@@ -1701,16 +1704,13 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		say("connsys: stopping after step 2 (connsys=%u): the CPU is let go with connsys=3\n", steps);
 		thread_terminate(current_thread());
 	}
+	/*
+	 * (No second attempt with CONNSYS's CPU reset: run of 31 October 02:40 -- after the reset COM_REG0 still read
+	 * 0x1d1e at the first look and the CPU's PC 0, and the read went unanswered as before: a CPU reset is not the
+	 * power-off and -on WMT does. That one is for later.)
+	 */
 	if (connsys_start_cpu(spm, steps) && steps >= 5) {
-		for (unsigned attempt = 2; !connsys_wmt(steps) && attempt <= 3; attempt++) {
-			say("connsys: the command channel did not come up: CONNSYS's CPU reset and started again, attempt %u of 3 "
-			    "(as WMT's power-on is done again on Android)\n", attempt);
-			connsys_cpu_reset();
-			connsys_btif_init();
-			if (!connsys_start_cpu(spm, steps)) {
-				break;
-			}
-		}
+		(void)connsys_wmt(steps);
 	}
 	say("connsys: stopping (connsys=%u)\n", steps);
 	thread_terminate(current_thread());
