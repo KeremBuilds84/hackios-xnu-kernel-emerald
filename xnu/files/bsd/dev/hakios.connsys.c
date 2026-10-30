@@ -32,6 +32,8 @@
  *   7  WMT's power-on: chip id, the A-die, FM's strap, the RF calibration (connsys_wmt_init).
  *   8  Wi-Fi: driver own, the WFDMA, the RAM code downloaded and started as gen4m does it (connsys_wifi).
  *   9  the firmware's command channel: CMD_ID_GET_NIC_CAPABILITY on TX ring 15 (connsys_wifi_commands).
+ *  10  a scan: CMD_ID_BASIC_CONFIG, the station's BSS activated with an address of its own (CMD_ID_BSS_ACTIVATE_
+ *      CTRL), CMD_ID_SCAN_REQ_V2 on 2.4 GHz, the beacons on RX ring 0, EVENT_ID_SCAN_DONE (connsys_wifi_scan).
  *
  * Next: the patch
  * (soc2_2_ram_mcu_1?_1_hdr.bin) and the Wi-Fi RAM code (soc2_2_ram_wifi / WIFI_RAM_CODE_soc2_2_1?_1),
@@ -65,7 +67,7 @@ static int say(const char *format, ...) __printflike(1, 2);
 static int
 say(const char *format, ...)
 {
-	char line[300];
+	char line[480];
 	va_list list;
 
 	va_start(list, format);
@@ -829,9 +831,13 @@ connsys_wmt_init(void)
 #define WF_CMD_BUF              0x50000         /* + slot * 0x1000 */
 #define WF_CMD_SLOTS            16
 #define WF_DMASHDL              0x6000          /* CONN_HIF DMASHDL, 0x5000a000 -> +0x6000 (PCIE_HIF_DMASHDL_BASE) */
+#define WF_DATA_RING            0               /* RX ring 0: the frames (RX_RING_DATA_IDX_0), the beacons of a scan */
+#define WF_DATA_RXD             0x2000          /* its descriptors */
+#define WF_DATA_BUF             0x100000        /* + slot * 0x1000 */
+#define WF_DATA_SLOTS           64
 
 static vm_offset_t wf, wf_dma, wf_sync;
-static uint32_t wf_tx_cpu, wf_rx_cpu, wf_cmd_cpu;
+static uint32_t wf_tx_cpu, wf_rx_cpu, wf_cmd_cpu, wf_data_cpu;
 static uint8_t wf_seq;
 
 static inline uint32_t
@@ -919,6 +925,21 @@ wf_wfdma_init(void)
 	for (unsigned g = 3; g <= 14; g++) {
 		wf_wr(WF_DMASHDL + 0x20 + g * 4, 0);
 	}
+
+	/* RX ring 0, the frames' (halWpdmaInitRxRing: RX_RING_DATA_IDX_0), before the DMA is on as gen4m does it */
+	for (unsigned i = 0; i < WF_DATA_SLOTS; i++) {
+		volatile uint32_t *rxd = (volatile uint32_t *)(wf_dma + WF_DATA_RXD + i * 16);
+
+		rxd[0] = (uint32_t)(WF_DMA_PHYS + WF_DATA_BUF + i * 0x1000);
+		rxd[1] = 0x1000u << 16;
+		rxd[2] = 0;
+		rxd[3] = 0;
+	}
+	wf_wr(WF_RX_RING(WF_DATA_RING, 0), (uint32_t)(WF_DMA_PHYS + WF_DATA_RXD));
+	wf_wr(WF_RX_RING_EXT(WF_DATA_RING), 0);
+	wf_wr(WF_RX_RING(WF_DATA_RING, 4), WF_DATA_SLOTS);
+	wf_data_cpu = WF_DATA_SLOTS - 1;
+	wf_wr(WF_RX_RING(WF_DATA_RING, 8), wf_data_cpu);
 
 	wf_wr(WF_RX_RING(WF_EVENT_RING, 0), (uint32_t)(WF_DMA_PHYS + WF_RXD));
 	wf_wr(WF_RX_RING_EXT(WF_EVENT_RING), 0);
@@ -1105,7 +1126,7 @@ wf_command(uint8_t id, bool set, const void *payload, uint32_t length, uint8_t *
 	return false;
 }
 
-static void
+static bool
 connsys_wifi_commands(void)
 {
 	static uint8_t query[116];                          /* sizeof(struct EVENT_NIC_CAPABILITY): the answer's room */
@@ -1117,13 +1138,13 @@ connsys_wifi_commands(void)
 	if (!wf_command(0x80, false, query, sizeof(query), &sequence)) {
 		say("connsys: step 9: the command was not taken by the DMA (TX ring 15 CPU %u DMA %u, GLO_CFG %#x)\n",
 		    wf_rd(WF_TX_RING(WF_CMD_RING, 8)), wf_rd(WF_TX_RING(WF_CMD_RING, 0xc)), wf_rd(WF_GLO_CFG));
-		return;
+		return false;
 	}
 	for (unsigned tries = 0; tries < 8; tries++) {
 		if (!wf_event(event, sizeof(event), &length, 1000)) {
 			say("connsys: step 9: no event in 1 s (RX ring 1 DMA index %u, CPU index %u, INT_STA %#x)\n",
 			    wf_rd(WF_RX_RING(WF_EVENT_RING, 0xc)), wf_rx_cpu, wf_rd(WF_INT_STA));
-			return;
+			return false;
 		}
 		if (length < 32 || event[24] != 0x01) {
 			say("connsys: step 9: an event of %u bytes, id %#x, sequence %u (not the capability; skipped)\n", length,
@@ -1134,7 +1155,7 @@ connsys_wifi_commands(void)
 	}
 	if (length < 32 + 36 || event[24] != 0x01) {
 		say("connsys: step 9: no capability event\n");
-		return;
+		return false;
 	}
 	memcpy(date, event + 32 + 20, 16);
 	say("connsys: step 9: THE FIRMWARE ANSWERS: capability (sequence %u, sent %u): product %#x, firmware version %#x, "
@@ -1143,6 +1164,283 @@ connsys_wifi_commands(void)
 	    event[38] ? "disabled" : "on", event[39] ? "used" : "not used", event[48], event[49],
 	    event[50] ? "FAILED" : "fine", event[51] ? "FAILED" : "fine", date,
 	    (event[40] | event[41] | event[42] | event[43] | event[44] | event[45]) ? "given" : "zero");
+	return true;
+}
+
+/*
+ * Step 10: a scan, as gen4m's AIS FSM does it for a scan request in its idle state (aisFsmSteps, AIS_STATE_SCAN):
+ *
+ *   - CMD_ID_BASIC_CONFIG (2), as wlanAdapterStart sends it after the capability (wlanUpdateBasicConfig): not native
+ *     802.11, no checksum offload, the assert path and debug level 0
+ *   - the station's address: the eFuse has none here and the NVRAM file is Android's, so a locally administered one
+ *     made from the clock, as wlanUpdateNetworkAddress does when it has none (its own 00:08:22 prefix is a vendor's;
+ *     this one has the local bit and is not anybody's). It is not written to the log.
+ *   - CMD_ID_BSS_ACTIVATE_CTRL (0x11, nicActivateNetworkEx): BSS 0, active, NETWORK_TYPE_AIS (0), own MAC index 0,
+ *     the address, the broadcast WTBL entry secPrivacySeekForBcEntry gives the first BSS (4: 0-3 are kept for BIP)
+ *   - CMD_ID_SCAN_REQ_V2 (3, scnSendScanReqV2): BSS 0, passive (no probe requests: the TX power tables of the NVRAM
+ *     are not given yet), the wildcard SSID, version 1, DBDC scan off (a 1x1 chip), channels 1-13 of 2.4 GHz, 120 ms
+ *     on each -- the struct as wsys_cmd_handler_fw.h has it, 1188 bytes
+ *   - the beacons and probe responses come on RX ring 0 as frames (RX_PKT_TYPE_RX_DATA): a 20-byte RX descriptor
+ *     (HW_MAC_RX_DESC: byte count, packet type in bits 13-15 and the groups present in bits 9-12 of the second
+ *     half-word, the channel at byte 5, the header length and a 2-byte offset flag at byte 6), groups 4, 1, 2, 3 of
+ *     16, 16, 8 and 24 bytes when present (nicRxFillRFB, nic_rxd_v1.c), then the 802.11 frame; RCPI0 in group 3's
+ *     fourth word, RSSI = RCPI / 2 - 110 (RCPI_TO_dBm)
+ *   - the end: EVENT_ID_SCAN_DONE (0x0d) on RX ring 1, with the number of channels done
+ * What is logged of each network heard: its SSID, channel and signal, once (the BSSIDs are kept here, not logged).
+ */
+#define CMD_ID_BASIC_CONFIG             0x02
+#define CMD_ID_SCAN_REQ_V2              0x03
+#define CMD_ID_BSS_ACTIVATE_CTRL        0x11
+#define EVENT_ID_SCAN_DONE              0x0d
+
+struct wf_scan_req {                    /* struct CMD_SCAN_REQ_V2 */
+	uint8_t seq, bss, type, ssid_type, ssid_num, probes, functions, version;
+	struct {
+		uint32_t length;
+		uint8_t ssid[32];
+	} ssid[4];
+	uint16_t probe_delay, dwell, timeout;
+	uint8_t channel_type, channel_count;
+	struct {
+		uint8_t band, channel;
+	} channel[32];
+	uint16_t ie_length;
+	uint8_t ie[600];
+	uint8_t channel_ext_count, ssid_ext_num;
+	uint16_t min_dwell;
+	struct {
+		uint8_t band, channel;
+	} channel_ext[32];
+	struct {
+		uint32_t length;
+		uint8_t ssid[32];
+	} ssid_ext[6];
+	uint8_t bssid[6], random_mac[6], ext_bssid[4][6];
+	uint8_t short_ssid_num, bssid_match_channel[4], bssid_match_ssid[4];
+	uint8_t padding[31];
+};
+_Static_assert(sizeof(struct wf_scan_req) == 1188, "CMD_SCAN_REQ_V2 is 1188 bytes");
+_Static_assert(__builtin_offsetof(struct wf_scan_req, ie_length) == 224, "u2IELen at 224");
+_Static_assert(__builtin_offsetof(struct wf_scan_req, ssid_ext) == 896, "arSSIDExtend at 896");
+
+/* the events of RX ring 1 for `ms`, said, until one with the id `want` (true), or none (false) */
+static bool
+wf_events(const char *what, uint8_t want, uint8_t *event, uint32_t room, uint32_t *length, unsigned ms)
+{
+	for (unsigned waited = 0; waited < ms; waited += 100) {
+		if (!wf_event(event, room, length, 100)) {
+			continue;
+		}
+		if (*length > 26 && event[24] == want) {
+			return true;
+		}
+		say("connsys: step 10: %s: an event of %u bytes, id %#x, sequence %u%s%02x %02x %02x %02x\n", what, *length,
+		    *length > 24 ? event[24] : 0, *length > 25 ? event[25] : 0, *length >= 36 ? "; its first bytes " : "; ",
+		    *length >= 36 ? event[32] : 0, *length >= 36 ? event[33] : 0, *length >= 36 ? event[34] : 0,
+		    *length >= 36 ? event[35] : 0);
+	}
+	return false;
+}
+
+struct wf_heard {
+	uint8_t bssid[6], channel;
+	int8_t rssi;
+};
+static struct wf_heard wf_networks[48];
+static unsigned wf_network_count, wf_frames, wf_other_frames;
+
+/* one frame of RX ring 0, if it is a beacon or a probe response of a network not heard yet: said */
+static void
+wf_scan_frame(const uint8_t *frame, uint32_t length)
+{
+	uint16_t type_half = (uint16_t)(frame[2] | frame[3] << 8);
+	unsigned groups = (type_half >> 9) & 0xf, packet = (type_half >> 13) & 7, at = 20;
+	unsigned header_length = frame[6] & 0x3f, channel = frame[5];
+	const uint8_t *header, *ie, *end;
+	int rssi = 0;
+	bool have_rssi = false;
+	char ssid[33] = "";
+	struct wf_heard *seen = NULL;
+
+	wf_frames++;
+	if (length < 20 || packet != 2) {                       /* RX_PKT_TYPE_RX_DATA */
+		wf_other_frames++;
+		return;
+	}
+	if (groups & (1u << 3)) {                               /* group 4 */
+		at += 16;
+	}
+	if (groups & (1u << 0)) {                               /* group 1 */
+		at += 16;
+	}
+	if (groups & (1u << 1)) {                               /* group 2 */
+		at += 8;
+	}
+	if (groups & (1u << 2)) {                               /* group 3: the RX vector */
+		uint32_t vector3;
+
+		if (at + 24 <= length) {
+			memcpy(&vector3, frame + at + 12, 4);
+			rssi = (int)((vector3 & 0xff) > 220 ? 220 : (vector3 & 0xff)) / 2 - 110;
+			have_rssi = true;
+		}
+		at += 24;
+	}
+	if (frame[6] & (1u << 6)) {                             /* RX_STATUS_HEADER_OFFSET: 2 bytes of padding */
+		at += 2;
+	}
+	if (header_length < 24) {
+		header_length = 24;
+	}
+	if (at + header_length + 12 > length) {
+		wf_other_frames++;
+		return;
+	}
+	header = frame + at;
+	if ((header[0] & 0xfc) != 0x80 && (header[0] & 0xfc) != 0x50) {       /* beacon, probe response */
+		wf_other_frames++;
+		return;
+	}
+	for (unsigned i = 0; i < wf_network_count; i++) {
+		if (memcmp(wf_networks[i].bssid, header + 16, 6) == 0) {
+			seen = &wf_networks[i];
+			break;
+		}
+	}
+	if (seen != NULL) {
+		return;
+	}
+	ie = header + header_length + 12;                       /* timestamp, interval, capability */
+	end = frame + length;
+	while (ie + 2 <= end && ie + 2 + ie[1] <= end) {
+		if (ie[0] == 3 && ie[1] == 1) {                         /* DS parameter set: the channel it is on */
+			channel = ie[2];
+		} else if (ie[0] == 0) {
+			unsigned n = ie[1] < 32 ? ie[1] : 32;
+
+			for (unsigned i = 0; i < n; i++) {
+				ssid[i] = (ie[2 + i] >= 0x20 && ie[2 + i] < 0x7f) ? (char)ie[2 + i] : '.';
+			}
+			ssid[n] = 0;
+		}
+		ie += 2 + ie[1];
+	}
+	if (wf_network_count < sizeof(wf_networks) / sizeof(wf_networks[0])) {
+		seen = &wf_networks[wf_network_count++];
+		memcpy(seen->bssid, header + 16, 6);
+		seen->channel = (uint8_t)channel;
+		seen->rssi = (int8_t)rssi;
+	}
+	if (have_rssi) {
+		say("connsys: step 10: HEARD \"%s\" on channel %u, %d dBm (a %s)\n", ssid[0] ? ssid : "(hidden)", channel, rssi,
+		    (header[0] & 0xfc) == 0x80 ? "beacon" : "probe response");
+	} else {
+		say("connsys: step 10: HEARD \"%s\" on channel %u (a %s; no RX vector)\n", ssid[0] ? ssid : "(hidden)",
+		    channel, (header[0] & 0xfc) == 0x80 ? "beacon" : "probe response");
+	}
+}
+
+/* the frames waiting on RX ring 0, each looked at and the slot given back */
+static void
+wf_scan_frames(void)
+{
+	static uint8_t frame[0x1000];
+
+	for (unsigned n = 0; n < WF_DATA_SLOTS; n++) {
+		uint32_t slot = (wf_data_cpu + 1) % WF_DATA_SLOTS;
+		volatile uint32_t *rxd = (volatile uint32_t *)(wf_dma + WF_DATA_RXD + slot * 16);
+		uint32_t got;
+
+		if (!(rxd[1] & (1u << 31))) {
+			return;
+		}
+		got = (rxd[1] >> 16) & 0x3fff;
+		if (got > sizeof(frame)) {
+			got = sizeof(frame);
+		}
+		memcpy(frame, (const void *)(wf_dma + WF_DATA_BUF + slot * 0x1000), got);
+		rxd[1] = 0x1000u << 16;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		wf_data_cpu = slot;
+		wf_wr(WF_RX_RING(WF_DATA_RING, 8), wf_data_cpu);
+		wf_scan_frame(frame, got);
+	}
+}
+
+static void
+connsys_wifi_scan(void)
+{
+	static struct wf_scan_req scan;
+	static uint8_t event[600];
+	uint8_t basic[12] = { 0 }, activate[12] = { 0 }, address[6], sequence = 0;
+	uint64_t clock = mach_absolute_time();
+	uint32_t length = 0;
+
+	say("connsys: step 10: CMD_ID_BASIC_CONFIG\n");
+	if (!wf_command(CMD_ID_BASIC_CONFIG, true, basic, sizeof(basic), &sequence)) {
+		say("connsys: step 10: the basic configuration was not taken by the DMA\n");
+		return;
+	}
+	(void)wf_events("after the basic configuration", 0xff, event, sizeof(event), &length, 300);
+
+	for (unsigned i = 0; i < 6; i++) {
+		clock = clock * 6364136223846793005ULL + 1442695040888963407ULL;
+		address[i] = (uint8_t)(clock >> 56);
+	}
+	address[0] = (uint8_t)((address[0] & 0xfc) | 0x02);   /* locally administered, unicast */
+	activate[0] = 0;                                       /* BSS 0 */
+	activate[1] = 1;                                       /* active */
+	activate[2] = 0;                                       /* NETWORK_TYPE_AIS */
+	activate[3] = 0;                                       /* own MAC index 0 */
+	memcpy(activate + 4, address, 6);
+	activate[10] = 4;                                      /* the broadcast WTBL entry */
+	say("connsys: step 10: CMD_ID_BSS_ACTIVATE_CTRL: BSS 0, a station, a locally administered address (not logged), "
+	    "broadcast entry 4\n");
+	if (!wf_command(CMD_ID_BSS_ACTIVATE_CTRL, true, activate, sizeof(activate), &sequence)) {
+		say("connsys: step 10: the activation was not taken by the DMA\n");
+		return;
+	}
+	(void)wf_events("after the activation", 0xff, event, sizeof(event), &length, 300);
+
+	memset(&scan, 0, sizeof(scan));
+	scan.seq = 1;
+	scan.bss = 0;
+	scan.type = 0;                                         /* SCAN_TYPE_PASSIVE_SCAN */
+	scan.ssid_type = 1;                                    /* SCAN_REQ_SSID_WILDCARD */
+	scan.version = 1;
+	scan.functions = 1u << 1;                              /* ENUM_SCN_DBDC_SCAN_DIS */
+	scan.dwell = 120;
+	scan.min_dwell = 120;
+	scan.channel_type = 4;                                 /* SCAN_CHANNEL_SPECIFIED */
+	scan.channel_count = 13;
+	for (unsigned c = 0; c < 13; c++) {
+		scan.channel[c].band = 1;                          /* BAND_2G4 */
+		scan.channel[c].channel = (uint8_t)(c + 1);
+	}
+	wf_network_count = wf_frames = wf_other_frames = 0;
+	say("connsys: step 10: CMD_ID_SCAN_REQ_V2: passive, channels 1-13 of 2.4 GHz, 120 ms each\n");
+	if (!wf_command(CMD_ID_SCAN_REQ_V2, true, &scan, sizeof(scan), &sequence)) {
+		say("connsys: step 10: the scan request was not taken by the DMA\n");
+		return;
+	}
+	for (unsigned waited = 0; waited < 8000; waited += 100) {
+		wf_scan_frames();
+		if (wf_event(event, sizeof(event), &length, 100)) {
+			if (length > 26 && event[24] == EVENT_ID_SCAN_DONE) {
+				wf_scan_frames();
+				say("connsys: step 10: SCAN DONE after about %u ms (event sequence %u, %u channel(s) done): %u "
+				    "network(s) heard, %u frame(s) on RX ring 0 (%u not beacons)\n", waited, event[32],
+				    length > 38 ? event[36] : 0, wf_network_count, wf_frames, wf_other_frames);
+				return;
+			}
+			say("connsys: step 10: during the scan: an event of %u bytes, id %#x, sequence %u\n", length,
+			    length > 24 ? event[24] : 0, length > 25 ? event[25] : 0);
+		}
+	}
+	say("connsys: step 10: no EVENT_ID_SCAN_DONE in 8 s: %u network(s) heard, %u frame(s) on RX ring 0 (%u not "
+	    "beacons); RX ring 0 CPU %u DMA %u, RX ring 1 CPU %u DMA %u, INT_STA %#x\n", wf_network_count, wf_frames,
+	    wf_other_frames, wf_rd(WF_RX_RING(WF_DATA_RING, 8)), wf_rd(WF_RX_RING(WF_DATA_RING, 0xc)),
+	    wf_rd(WF_RX_RING(WF_EVENT_RING, 8)), wf_rd(WF_RX_RING(WF_EVENT_RING, 0xc)), wf_rd(WF_INT_STA));
 }
 
 static uint32_t wifi_steps;
@@ -1268,8 +1566,8 @@ connsys_wifi(void)
 		if ((sync & 6u) == 6u) {
 			say("connsys: step 8: THE WI-FI FIRMWARE RUNS: ready bits set (SW_SYNC0 %#x) after %u ms\n", sync, i * 10);
 			wf_wr(WF_GLO_CFG, wf_rd(WF_GLO_CFG) & ~(1u << 9));          /* download mode off */
-			if (wifi_steps >= 9) {
-				connsys_wifi_commands();
+			if (wifi_steps >= 9 && connsys_wifi_commands() && wifi_steps >= 10) {
+				connsys_wifi_scan();
 			}
 			return;
 		}
