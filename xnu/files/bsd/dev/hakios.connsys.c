@@ -30,6 +30,7 @@
  *              fw/), as Android does it before the CPU is let go (below, connsys_firmware_in).
  *   5  BTIF set up, WMT's first command over STP (mandatory mode); 6  STP into its full mode (connsys_wmt below).
  *   7  WMT's power-on: chip id, the A-die, FM's strap, the RF calibration (connsys_wmt_init).
+ *   8  Wi-Fi: driver own, the WFDMA, the RAM code downloaded and started as gen4m does it (connsys_wifi).
  *
  * Next: the patch
  * (soc2_2_ram_mcu_1?_1_hdr.bin) and the Wi-Fi RAM code (soc2_2_ram_wifi / WIFI_RAM_CODE_soc2_2_1?_1),
@@ -333,6 +334,8 @@ write_mask(vm_offset_t address, uint32_t value, uint32_t mask)
  * "1d" is the set for an MT6631 A-die (gen4m's kalGetFwFlavorByPlat, plat/mt6789: 0x6631 -> 'd', 0x6635 -> 'e').
  * The files are the phone's /vendor/firmware ones, in the image's fw/ (userland/build.sh, from ../fw-emerald).
  */
+static vm_offset_t connsys_emi;         /* CONNSYS's EMI, mapped in step 3 (Wi-Fi's EMI sections go there, step 8) */
+
 static bool
 connsys_firmware_in(vm_offset_t emi)
 {
@@ -387,6 +390,8 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 	/* (from the kernel's map, not the I/O map: that one has 8 MB in all, and the Infinix's port found 4 MB at once
 	 * too much for it -- hakios-mt6768, run 308; write-combining, normal memory, as the firmware is copied in) */
 	vm_offset_t emi = ml_io_map_unmappable(CONSYS_EMI_PHYS, CONSYS_EMI_SIZE, VM_WIMG_WCOMB);
+
+	connsys_emi = emi;
 	uint32_t idle = 0;
 	unsigned looks = 0;
 
@@ -756,6 +761,389 @@ connsys_wmt_init(void)
 	}
 }
 
+/* ---- step 8: Wi-Fi itself -- gen4m's bring-up of the WFDMA and the download of its RAM code ------------------ *
+ *
+ * On a SoC Wi-Fi is not turned on by WMT: MediaTek's gen4m driver (wlan_core_gen4m; this phone is its SOC2_1X1:
+ * Android.mk, WLAN_CHIP_ID 6789) talks to CONNSYS's Wi-Fi side straight over the AXI bus, through a DMA engine of
+ * its own, the WFDMA, and loads the Wi-Fi RAM code itself. What is done here is what its probe and
+ * wlanDownloadFW do, with the same registers and packets:
+ *
+ *   - the bus window: wifi@18000000 in the device tree; the chip's addresses as soc2_1x1_bus2chip_cr_mapping maps
+ *     them (CONN_HIF PDMA 0x50000000 -> +0x4000, HOST_CSR 0xe0000 -> +0x7000, CONN_TOP_MISC_ON -> +0xc0000)
+ *   - driver own: HOST_CSR LPCTL (+0x7000) = CLR_OWN (bit 1), until SET_OWN (bit 0) reads 0 (asicLowPowerOwnClear)
+ *   - the WFDMA (halWpdmaInitRing, asicPdmaConfig, asicEnableFWDownload): its DMA stopped and its pointers reset;
+ *     TX ring 3 -- the firmware-download ring (bus_info.tx_ring_fwdl_idx), on which the init commands go too
+ *     (u2TxInitCmdPort == u2TxFwDlPort) -- and RX ring 1, the events' (HIF_IMG_DL_STATUS_PORT_IDX); DMA on with
+ *     burst 3, write-back of DMA-done, multi-DMA 2, little-endian FIFO, no clock gating, 36-bit addresses, and
+ *     DMASHDL bypassed for ring 3 (download mode). The memory is Android's wifi-reserve-memory, 0xbf000000 (6 MB,
+ *     "WiFi DMA" in emeraldPkg's memory map): below 4 GB, so no ring needs its high bits.
+ *   - the RAM code, WIFI_RAM_CODE_soc2_2_1d_1.bin (gen4m's name: "WIFI_RAM_CODE" "_soc2_2" + "_%u%s_%u" with
+ *     IP set 1, flavor 'd' for the MT6631, 1): a CONNAC image -- its regions, then a region tailer of 40 bytes each
+ *     and a common tailer of 36 at the end (wlanGetConnacTailerInfo). Each region (wlanImageSectionDownloadStage):
+ *     INIT_CMD_ID_DOWNLOAD_CONFIG with its address, length and data mode (wlanGetDataMode, ack asked for), its
+ *     INIT_EVENT_ID_CMD_RESULT awaited; then the region in pieces of 2048 bytes (CMD_PKT_SIZE_FOR_IMAGE), each a
+ *     PDA packet. An init packet (asicFillInitCmdTxdInfo): 32 bytes of TXD for the hardware (byte count, PQ 0x8000
+ *     or 0xf800 for PDA, header format 0xa0, packet format 2 = command or 3 = PDA download), then the
+ *     INIT_HIF_TX_HEADER (byte count less those 32, then INIT_WIFI_CMD: command id, 0xa0, sequence number, 24
+ *     bytes of zeros), then the payload, padded to a word. An event on RX ring 1: 20 bytes of RX descriptor, then
+ *     INIT_WIFI_EVENT (byte count, 0xe000, event id, sequence number, 2) and INIT_EVENT_CMD_RESULT (status...).
+ *   - INIT_CMD_ID_WIFI_START (wlanConfigWifiFunc) with the RAM entry if a region has one, its result awaited, then
+ *     the firmware's ready bits polled: CONN_CFG_ON_CONN_ON_MISC (0x81021140 -> 0x180c1140) bits 1 and 2
+ *     (WIFI_FUNC_NO_CR4_READY_BITS << SW_SYNC0_RDY_OFFSET) -- what wlanCheckWifiFunc waits for.
+ */
+#define WIFI_PHYS               0x18000000UL
+#define WF_PDMA                 0x4000          /* CONN_HIF PDMA */
+#define WF_INT_STA              (WF_PDMA + 0x200)
+#define WF_INT_MSK              (WF_PDMA + 0x204)
+#define WF_GLO_CFG              (WF_PDMA + 0x208)
+#define WF_RST_PTR              (WF_PDMA + 0x20c)
+#define WF_PAUSE_TX_Q           (WF_PDMA + 0x224)
+#define WF_PAUSE_RX_Q_TH10      (WF_PDMA + 0x260)
+#define WF_PAUSE_RX_Q_TH32      (WF_PDMA + 0x264)
+#define WF_APSRC_ACK            (WF_PDMA + 0x160)
+#define WF_TX_RING(n, r)        (WF_PDMA + 0x300 + (n) * 0x10 + (r))    /* r: 0 base, 4 count, 8 CPU index, 0xc DMA index */
+#define WF_RX_RING(n, r)        (WF_PDMA + 0x400 + (n) * 0x10 + (r))
+#define WF_TX_RING_EXT(n)       (WF_PDMA + 0x500 + (n) * 4)
+#define WF_RX_RING_EXT(n)       (WF_PDMA + 0x580 + (n) * 4)
+#define WF_LPCTL                0x7000          /* HOST_CSR: bit 0 SET_OWN (reads 1 while the firmware owns), bit 1 CLR_OWN */
+#define WF_IRQ_ENA              0x7008
+#define WF_SW_SYNC0_PHYS        0x180c1140UL   /* (its own page: the window mapped is only the first 32 KB) */
+#define GLO_TX_DMA_EN           (1u << 0)
+#define GLO_TX_DMA_BUSY         (1u << 1)
+#define GLO_RX_DMA_EN           (1u << 2)
+#define GLO_RX_DMA_BUSY         (1u << 3)
+
+#define WF_DMA_PHYS             0xbf000000UL
+#define WF_DMA_SIZE             0x200000UL
+#define WF_TXD                  0x0             /* TX ring 3's descriptors */
+#define WF_RXD                  0x1000          /* RX ring 1's */
+#define WF_TXBUF                0x10000         /* + slot * 0x1000 */
+#define WF_RXBUF                0x80000         /* + slot * 0x1000 */
+#define WF_TX_SLOTS             64
+#define WF_RX_SLOTS             16
+#define WF_FWDL_RING            3
+#define WF_EVENT_RING           1
+
+static vm_offset_t wf, wf_dma, wf_sync;
+static uint32_t wf_tx_cpu, wf_rx_cpu;
+static uint8_t wf_seq;
+
+static inline uint32_t
+wf_rd(uint32_t offset)
+{
+	return *(volatile uint32_t *)(wf + offset);
+}
+
+static inline void
+wf_wr(uint32_t offset, uint32_t value)
+{
+	*(volatile uint32_t *)(wf + offset) = value;
+}
+
+static bool
+wf_driver_own(void)
+{
+	wf_wr(WF_LPCTL, 1u << 1);
+	for (unsigned i = 0; i < 2000; i++) {
+		if (!(wf_rd(WF_LPCTL) & 1)) {
+			return true;
+		}
+		delay(100);
+	}
+	return false;
+}
+
+static void
+wf_wfdma_init(void)
+{
+	uint32_t glo = wf_rd(WF_GLO_CFG);
+
+	wf_wr(WF_GLO_CFG, glo & ~(GLO_TX_DMA_EN | GLO_RX_DMA_EN));
+	for (unsigned i = 0; i < 1000 && (wf_rd(WF_GLO_CFG) & (GLO_TX_DMA_BUSY | GLO_RX_DMA_BUSY)); i++) {
+		delay(10);
+	}
+	wf_wr(WF_RST_PTR, 0xffffffff);
+
+	for (unsigned i = 0; i < WF_TX_SLOTS * 16; i += 4) {
+		*(volatile uint32_t *)(wf_dma + WF_TXD + i) = 0;
+	}
+	for (unsigned i = 0; i < WF_TX_SLOTS; i++) {
+		/* (an unused TX descriptor is DMA-done, as halWpdmaAllocTxRing leaves it) */
+		*(volatile uint32_t *)(wf_dma + WF_TXD + i * 16 + 4) = 1u << 31;
+	}
+	wf_wr(WF_TX_RING(WF_FWDL_RING, 0), (uint32_t)(WF_DMA_PHYS + WF_TXD));
+	wf_wr(WF_TX_RING_EXT(WF_FWDL_RING), 0);
+	wf_wr(WF_TX_RING(WF_FWDL_RING, 4), WF_TX_SLOTS);
+	wf_wr(WF_TX_RING(WF_FWDL_RING, 8), 0);
+	wf_tx_cpu = 0;
+
+	for (unsigned i = 0; i < WF_RX_SLOTS; i++) {
+		volatile uint32_t *rxd = (volatile uint32_t *)(wf_dma + WF_RXD + i * 16);
+
+		rxd[0] = (uint32_t)(WF_DMA_PHYS + WF_RXBUF + i * 0x1000);
+		rxd[1] = 0x1000u << 16;                         /* SDLen0 (bits 16-29) = the buffer, DMA-done 0 */
+		rxd[2] = 0;
+		rxd[3] = 0;
+	}
+	wf_wr(WF_RX_RING(WF_EVENT_RING, 0), (uint32_t)(WF_DMA_PHYS + WF_RXD));
+	wf_wr(WF_RX_RING_EXT(WF_EVENT_RING), 0);
+	wf_wr(WF_RX_RING(WF_EVENT_RING, 4), WF_RX_SLOTS);
+	wf_rx_cpu = WF_RX_SLOTS - 1;
+	wf_wr(WF_RX_RING(WF_EVENT_RING, 8), wf_rx_cpu);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	glo = wf_rd(WF_GLO_CFG);
+	glo |= GLO_TX_DMA_EN | GLO_RX_DMA_EN;
+	glo = (glo & ~(3u << 4)) | (3u << 4);                   /* pdma_bt_size 3 */
+	glo |= 1u << 6;                                         /* tx_wb_ddone */
+	glo |= 1u << 9;                                         /* bypass_dmashdl_txring3: download mode */
+	glo = (glo & ~(3u << 10)) | (2u << 10);                 /* multi_dma_en 2 */
+	glo |= 1u << 12;                                        /* fifo_little_endian */
+	glo |= 1u << 26;                                        /* pdma_addr_ext_en (u4DmaMask 36) */
+	glo |= 1u << 30;                                        /* clk_gate_dis */
+	wf_wr(WF_GLO_CFG, glo);
+	wf_wr(WF_PAUSE_TX_Q, 0);
+	wf_wr(WF_APSRC_ACK, wf_rd(WF_APSRC_ACK) | (1u << 4));
+	wf_wr(WF_PAUSE_RX_Q_TH10, 2u | (2u << 16));
+	wf_wr(WF_PAUSE_RX_Q_TH32, 2u | (2u << 16));
+	wf_wr(WF_IRQ_ENA, 1);                                   /* (asicCapInit) */
+}
+
+/* one packet on TX ring 3, and wait for the DMA to have taken it */
+static bool
+wf_send(const uint8_t *packet, uint32_t length)
+{
+	uint32_t slot = wf_tx_cpu;
+	vm_offset_t buffer = wf_dma + WF_TXBUF + slot * 0x1000;
+	volatile uint32_t *txd = (volatile uint32_t *)(wf_dma + WF_TXD + slot * 16);
+
+	if (length > 0x1000) {
+		return false;
+	}
+	memcpy((void *)buffer, packet, length);
+	txd[0] = (uint32_t)(WF_DMA_PHYS + WF_TXBUF + slot * 0x1000);
+	txd[2] = 0;
+	txd[3] = 0;
+	txd[1] = (length & 0x3fff) << 16 | (1u << 30);          /* SDLen0, LastSec0, DMA-done 0 */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wf_tx_cpu = (wf_tx_cpu + 1) % WF_TX_SLOTS;
+	wf_wr(WF_TX_RING(WF_FWDL_RING, 8), wf_tx_cpu);
+	for (unsigned i = 0; i < 20000; i++) {
+		if (wf_rd(WF_TX_RING(WF_FWDL_RING, 0xc)) == wf_tx_cpu) {
+			return true;
+		}
+		delay(5);
+	}
+	return false;
+}
+
+/* an init command or a PDA piece, laid out as asicFillInitCmdTxdInfo does (see above) */
+static bool
+wf_init_packet(uint8_t command, const void *payload, uint32_t length, uint8_t *sequence)
+{
+	static uint8_t packet[64 + 2048 + 4];
+	uint32_t total = 64 + length;
+	uint16_t count = (uint16_t)total, inner = (uint16_t)(total - 32);
+	bool pda = command == 0;
+
+	if (length > 2048) {
+		return false;
+	}
+	memset(packet, 0, 64);
+	memcpy(packet + 0, &count, 2);
+	packet[2] = 0x00;
+	packet[3] = pda ? 0xf8 : 0x80;                          /* PQ_ID 0xf800 / 0x8000 */
+	packet[5] = 0xa0;                                       /* header format */
+	packet[7] = pda ? 3 : 2;                                /* packet format: PDA download / command */
+	memcpy(packet + 32, &inner, 2);
+	packet[36] = command;
+	packet[37] = 0xa0;
+	packet[39] = ++wf_seq;
+	memcpy(packet + 64, payload, length);
+	if (sequence != NULL) {
+		*sequence = wf_seq;
+	}
+	while (total & 3) {
+		packet[total++] = 0;
+	}
+	return wf_send(packet, total);
+}
+
+/* the next event on RX ring 1: true and its bytes, or false after `ms` */
+static bool
+wf_event(uint8_t *event, uint32_t room, uint32_t *length, unsigned ms)
+{
+	uint32_t slot = (wf_rx_cpu + 1) % WF_RX_SLOTS;
+	volatile uint32_t *rxd = (volatile uint32_t *)(wf_dma + WF_RXD + slot * 16);
+
+	for (unsigned i = 0; i <= ms * 10; i++) {
+		if (rxd[1] & (1u << 31)) {
+			uint32_t got = (rxd[1] >> 16) & 0x3fff;
+
+			*length = got;
+			memcpy(event, (const void *)(wf_dma + WF_RXBUF + slot * 0x1000), got < room ? got : room);
+			rxd[1] = 0x1000u << 16;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			wf_rx_cpu = slot;
+			wf_wr(WF_RX_RING(WF_EVENT_RING, 8), wf_rx_cpu);
+			return true;
+		}
+		delay(100);
+	}
+	return false;
+}
+
+/* an INIT_EVENT_ID_CMD_RESULT for `sequence`, status 0 (wlanConfigWifiFuncStatus) */
+static bool
+wf_result(const char *what, uint8_t sequence, unsigned ms)
+{
+	uint8_t event[64];
+	uint32_t length = 0;
+
+	if (!wf_event(event, sizeof(event), &length, ms)) {
+		say("connsys: step 8: %s: no event in %u ms (RX ring 1 DMA index %u, CPU index %u, INT_STA %#x)\n", what, ms,
+		    wf_rd(WF_RX_RING(WF_EVENT_RING, 0xc)), wf_rx_cpu, wf_rd(WF_INT_STA));
+		return false;
+	}
+	if (length < 29 || event[24] != 1 || event[25] != sequence || event[28] != 0) {
+		say("connsys: step 8: %s: event of %u bytes: id %u, sequence %u (sent %u), status %u -- %02x %02x %02x %02x "
+		    "%02x %02x %02x %02x\n", what, length, length > 24 ? event[24] : 0, length > 25 ? event[25] : 0, sequence,
+		    length > 28 ? event[28] : 0xff, event[20], event[21], event[22], event[23], event[24], event[25], event[26],
+		    event[27]);
+		return false;
+	}
+	return true;
+}
+
+static void
+connsys_wifi(void)
+{
+	static const char name[] = "WIFI_RAM_CODE_soc2_2_1d_1.bin";
+	const uint8_t *image;
+	uint64_t size = 0;
+	uint8_t regions, sequence = 0;
+	uint32_t ram_entry = 0, offset = 0, sync;
+	char version[11] = "", date[16] = "";
+
+	say("connsys: step 8: Wi-Fi: the bus window, driver own, the WFDMA, the RAM code (gen4m's way)\n");
+	wf = ml_io_map(WIFI_PHYS, 0x8000);
+	wf_sync = ml_io_map(WF_SW_SYNC0_PHYS & ~0xfffUL, 0x1000) + (WF_SW_SYNC0_PHYS & 0xfffUL);
+	wf_dma = ml_io_map_unmappable(WF_DMA_PHYS, WF_DMA_SIZE, VM_WIMG_WCOMB);
+	if (!wf_driver_own()) {
+		say("connsys: step 8: driver own not given (LPCTL %#x): stopping\n", wf_rd(WF_LPCTL));
+		return;
+	}
+	say("connsys: step 8: driver own (LPCTL %#x); SW_SYNC0 %#x, WFDMA GLO_CFG %#x, INT_STA %#x\n", wf_rd(WF_LPCTL),
+	    *(volatile uint32_t *)wf_sync, wf_rd(WF_GLO_CFG), wf_rd(WF_INT_STA));
+	wf_wfdma_init();
+	say("connsys: step 8: WFDMA on: GLO_CFG %#x, TX ring 3 base %#x count %u, RX ring 1 base %#x count %u CPU %u DMA %u\n",
+	    wf_rd(WF_GLO_CFG), wf_rd(WF_TX_RING(WF_FWDL_RING, 0)), wf_rd(WF_TX_RING(WF_FWDL_RING, 4)),
+	    wf_rd(WF_RX_RING(WF_EVENT_RING, 0)), wf_rd(WF_RX_RING(WF_EVENT_RING, 4)), wf_rd(WF_RX_RING(WF_EVENT_RING, 8)),
+	    wf_rd(WF_RX_RING(WF_EVENT_RING, 0xc)));
+
+	image = hakios_image_file("fw", name, &size, NULL);
+	if (image == NULL || size < 36) {
+		say("connsys: step 8: fw/%s is not in the image (userland/build.sh, from ../fw-emerald): stopping\n", name);
+		return;
+	}
+	regions = image[size - 36 + 2];
+	memcpy(version, image + size - 36 + 7, 10);
+	memcpy(date, image + size - 36 + 17, 15);
+	say("connsys: step 8: %s, %llu bytes: chip %u, E%u, %u region(s), RAM version %s, built %s\n", name, size,
+	    image[size - 36], image[size - 36 + 1] + 1, regions, version, date);
+	if (regions == 0 || regions > 8 || size < 36 + regions * 40u) {
+		say("connsys: step 8: the tailer makes no sense: stopping\n");
+		return;
+	}
+	for (unsigned r = 0; r < regions; r++) {
+		const uint8_t *tailer = image + size - 36 - (regions - r) * 40u;
+		uint32_t address, length, mode = 1u << 31;      /* DOWNLOAD_CONFIG_ACK_OPTION */
+		uint8_t feature = tailer[24];
+		struct {
+			uint32_t address, length, mode;
+		} config;
+
+		memcpy(&address, tailer + 16, 4);
+		memcpy(&length, tailer + 20, 4);
+		if (feature & 1) {                              /* FW_FEATURE_SET_ENCRY */
+			mode |= (1u << 3) | (feature & 6u) | 1u;    /* reset option, key index, encryption */
+			if (feature & (1u << 4)) {
+				mode |= 1u << 6;                        /* scramble */
+			}
+		}
+		if ((feature & (1u << 5)) && ram_entry == 0) {
+			ram_entry = address;                        /* DOWNLOAD_CONFIG_VALID_RAM_ENTRY */
+		}
+		say("connsys: step 8: region %u: %u bytes for %#x, feature %#x, data mode %#x%s\n", r, length, address, feature,
+		    mode, (feature & (1u << 6)) ? " (not downloaded)" : (feature & (1u << 7)) ? " (EMI)" : "");
+		if (offset + length > size) {
+			say("connsys: step 8: region %u goes past the file: stopping\n", r);
+			return;
+		}
+		if (feature & (1u << 6)) {                      /* FW_FEATURE_NOT_DOWNLOAD */
+			offset += length;
+			continue;
+		}
+		if (feature & (1u << 7)) {                      /* DOWNLOAD_CONFIG_EMI: into CONNSYS's EMI, by the low 24 bits */
+			uint32_t at = address & 0xffffff;
+
+			if (connsys_emi == 0 || at < 0x2e0000 || at + length > CONSYS_EMI_SIZE) {
+				say("connsys: step 8: region %u's EMI place %#x would overwrite the firmware there or leave the EMI: "
+				    "stopping\n", r, at);
+				return;
+			}
+			memcpy((void *)(connsys_emi + at), image + offset, length);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			offset += length;
+			continue;
+		}
+		config.address = address;
+		config.length = length;
+		config.mode = mode;
+		if (!wf_init_packet(1, &config, sizeof(config), &sequence)) {   /* INIT_CMD_ID_DOWNLOAD_CONFIG */
+			say("connsys: step 8: region %u: the configuration was not taken by the DMA (TX ring 3 CPU %u DMA %u)\n", r,
+			    wf_rd(WF_TX_RING(WF_FWDL_RING, 8)), wf_rd(WF_TX_RING(WF_FWDL_RING, 0xc)));
+			return;
+		}
+		if (!wf_result("download configuration", sequence, 1000)) {
+			return;
+		}
+		for (uint32_t at = 0; at < length; at += 2048) {
+			uint32_t piece = length - at < 2048 ? length - at : 2048;
+
+			if (!wf_init_packet(0, image + offset + at, piece, NULL)) {
+				say("connsys: step 8: region %u: piece at %u not taken by the DMA (TX ring 3 CPU %u DMA %u)\n", r, at,
+				    wf_rd(WF_TX_RING(WF_FWDL_RING, 8)), wf_rd(WF_TX_RING(WF_FWDL_RING, 0xc)));
+				return;
+			}
+		}
+		say("connsys: step 8: region %u in: %u pieces\n", r, (length + 2047) / 2048);
+		offset += length;
+	}
+	{
+		struct {
+			uint32_t override, address;
+		} start = { ram_entry != 0 ? 1u : 0u, ram_entry };
+
+		if (!wf_init_packet(2, &start, sizeof(start), &sequence) ||     /* INIT_CMD_ID_WIFI_START */
+		    !wf_result("Wi-Fi start", sequence, 2000)) {
+			say("connsys: step 8: the Wi-Fi start was not answered as gen4m expects\n");
+			return;
+		}
+	}
+	for (unsigned i = 0; i < 200; i++) {
+		sync = *(volatile uint32_t *)wf_sync;
+		if ((sync & 6u) == 6u) {
+			say("connsys: step 8: THE WI-FI FIRMWARE RUNS: ready bits set (SW_SYNC0 %#x) after %u ms -- next is its "
+			    "command channel (TX ring 15) and the scan\n", sync, i * 10);
+			wf_wr(WF_GLO_CFG, wf_rd(WF_GLO_CFG) & ~(1u << 9));          /* download mode off */
+			return;
+		}
+		delay(10000);
+	}
+	say("connsys: step 8: Wi-Fi started, but its ready bits did not come in 2 s (SW_SYNC0 %#x)\n", *(volatile uint32_t *)wf_sync);
+}
+
 static void
 connsys_wmt(uint32_t steps)
 {
@@ -791,6 +1179,9 @@ connsys_wmt(uint32_t steps)
 	say("connsys: step 6: STP in its full mode, as on Android: the WMT channel works\n");
 	if (steps >= 7) {
 		connsys_wmt_init();
+		if (steps >= 8 && wmt_last_length >= 6 && wmt_last[4] == 0x00 && wmt_last[5] == 0x01) {
+			connsys_wifi();
+		}
 	}
 }
 

@@ -419,8 +419,8 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 fi
 # ... and emerald's Wi-Fi/Bluetooth firmware (MediaTek CONNSYS, bsd/dev/hakios.connsys.c, connsys=4): the MCU's, Bluetooth's
 # and Wi-Fi's RAM code for an MT6631 A-die ("1d"), from the phone's /vendor/firmware -- devices/emerald/pull-firmware.sh
-# puts it in ../fw-emerald/vendor-firmware (1.1 MB; the vendor's, never in the repository)
-for f in soc2_2_ram_mcu_1d_1_hdr.bin soc2_2_ram_bt_1d_1_hdr.bin soc2_2_ram_wifi_1d_1_hdr.bin; do
+# puts it in ../fw-emerald/vendor-firmware (1.8 MB with the Wi-Fi RAM code, connsys=8; the vendor's, never in the repository)
+for f in soc2_2_ram_mcu_1d_1_hdr.bin soc2_2_ram_bt_1d_1_hdr.bin soc2_2_ram_wifi_1d_1_hdr.bin WIFI_RAM_CODE_soc2_2_1d_1.bin; do
 	[ -f ../fw-emerald/vendor-firmware/$f ] || continue
 	mkdir -p root/fw
 	install -m 0644 ../fw-emerald/vendor-firmware/$f root/fw/
