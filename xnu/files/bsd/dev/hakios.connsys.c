@@ -31,6 +31,7 @@
  *   5  BTIF set up, WMT's first command over STP (mandatory mode); 6  STP into its full mode (connsys_wmt below).
  *   7  WMT's power-on: chip id, the A-die, FM's strap, the RF calibration (connsys_wmt_init).
  *   8  Wi-Fi: driver own, the WFDMA, the RAM code downloaded and started as gen4m does it (connsys_wifi).
+ *   9  the firmware's command channel: CMD_ID_GET_NIC_CAPABILITY on TX ring 15 (connsys_wifi_commands).
  *
  * Next: the patch
  * (soc2_2_ram_mcu_1?_1_hdr.bin) and the Wi-Fi RAM code (soc2_2_ram_wifi / WIFI_RAM_CODE_soc2_2_1?_1),
@@ -823,9 +824,14 @@ connsys_wmt_init(void)
 #define WF_RX_SLOTS             16
 #define WF_FWDL_RING            3
 #define WF_EVENT_RING           1
+#define WF_CMD_RING             15              /* bus_info.tx_ring_cmd_idx: the commands once the firmware runs */
+#define WF_CMD_TXD              0x800           /* its descriptors */
+#define WF_CMD_BUF              0x50000         /* + slot * 0x1000 */
+#define WF_CMD_SLOTS            16
+#define WF_DMASHDL              0x6000          /* CONN_HIF DMASHDL, 0x5000a000 -> +0x6000 (PCIE_HIF_DMASHDL_BASE) */
 
 static vm_offset_t wf, wf_dma, wf_sync;
-static uint32_t wf_tx_cpu, wf_rx_cpu;
+static uint32_t wf_tx_cpu, wf_rx_cpu, wf_cmd_cpu;
 static uint8_t wf_seq;
 
 static inline uint32_t
@@ -885,6 +891,35 @@ wf_wfdma_init(void)
 		rxd[2] = 0;
 		rxd[3] = 0;
 	}
+	/* the command ring (halWpdmaInitTxRing: TX_RING_CMD_IDX_3 -> bus_info.tx_ring_cmd_idx 15) */
+	for (unsigned i = 0; i < WF_CMD_SLOTS; i++) {
+		volatile uint32_t *txd = (volatile uint32_t *)(wf_dma + WF_CMD_TXD + i * 16);
+
+		txd[0] = 0;
+		txd[1] = 1u << 31;
+		txd[2] = 0;
+		txd[3] = 0;
+	}
+	wf_wr(WF_TX_RING(WF_CMD_RING, 0), (uint32_t)(WF_DMA_PHYS + WF_CMD_TXD));
+	wf_wr(WF_TX_RING_EXT(WF_CMD_RING), 0);
+	wf_wr(WF_TX_RING(WF_CMD_RING, 4), WF_CMD_SLOTS);
+	wf_wr(WF_TX_RING(WF_CMD_RING, 8), 0);
+	wf_cmd_cpu = 0;
+	/*
+	 * The DMA scheduler, as asicPcieDmaShdlInit sets it up before the rings (halHifSwInfoInit): packet sizes (PLE 1,
+	 * PSE 0x18 pages of 128), refill off for groups 2-15 (two data rings: group 1 on), groups 0 and 1 a quota of 3 to
+	 * 0xfff, WMM1's queues to group 1, the other groups none. Ring 3 bypasses it while the firmware is downloaded.
+	 */
+	wf_wr(WF_DMASHDL + 0x1c, (wf_rd(WF_DMASHDL + 0x1c) & ~0x0fff0fffu) | 0x1u | (0x18u << 16));
+	wf_wr(WF_DMASHDL + 0x10, 0xfffc0000u);
+	wf_wr(WF_DMASHDL + 0x20, 0x3u | (0xfffu << 16));
+	wf_wr(WF_DMASHDL + 0x24, 0x3u | (0xfffu << 16));
+	wf_wr(WF_DMASHDL + 0x28, 0);
+	wf_wr(WF_DMASHDL + 0xd0, 0x11110000u);
+	for (unsigned g = 3; g <= 14; g++) {
+		wf_wr(WF_DMASHDL + 0x20 + g * 4, 0);
+	}
+
 	wf_wr(WF_RX_RING(WF_EVENT_RING, 0), (uint32_t)(WF_DMA_PHYS + WF_RXD));
 	wf_wr(WF_RX_RING_EXT(WF_EVENT_RING), 0);
 	wf_wr(WF_RX_RING(WF_EVENT_RING, 4), WF_RX_SLOTS);
@@ -1015,6 +1050,103 @@ wf_result(const char *what, uint8_t sequence, unsigned ms)
 	return true;
 }
 
+/*
+ * Step 9: the firmware's command channel. A command once the RAM code runs (wlanSendCommand -> halWpdmaWriteCmd)
+ * goes on TX ring 15 as a WIFI_CMD (asicFillCmdTxdInfo): the same 32 bytes of TXD (PQ 0x8000, 0xa0, packet format
+ * 2), then the length less those 32, a PQ id of 0, the command id, 0xa0, set/query, the sequence number, an
+ * extended id, S2D index 3 (H2N_H2C), 20 bytes of zeros, then the payload. Its event comes on RX ring 1: 20 bytes of
+ * RX descriptor, then WIFI_EVENT (length, 0xe000, event id, sequence number, version, ... 12 bytes) and the payload.
+ * The first command gen4m sends after the start is CMD_ID_GET_NIC_CAPABILITY (0x80), answered by EVENT_ID_NIC_
+ * CAPABILITY (1): the product id, the firmware's version, its build date, whether the RF and baseband calibrations
+ * failed (wlanQueryNicCapability). The MAC address in it is not written to the log.
+ */
+static bool
+wf_command(uint8_t id, bool set, const void *payload, uint32_t length, uint8_t *sequence)
+{
+	uint32_t slot = wf_cmd_cpu, total = 64 + length;
+	uint8_t *packet = (uint8_t *)(wf_dma + WF_CMD_BUF + slot * 0x1000);
+	volatile uint32_t *txd = (volatile uint32_t *)(wf_dma + WF_CMD_TXD + slot * 16);
+	uint16_t count = (uint16_t)total, inner = (uint16_t)(total - 32);
+
+	if (total > 0x1000) {
+		return false;
+	}
+	memset(packet, 0, 64);
+	memcpy(packet + 0, &count, 2);
+	packet[3] = 0x80;                                       /* PQ_ID 0x8000 */
+	packet[5] = 0xa0;
+	packet[7] = 2;                                          /* TXD_PKT_FT_CMD */
+	memcpy(packet + 32, &inner, 2);
+	packet[36] = id;
+	packet[37] = 0xa0;
+	packet[38] = set ? 1 : 0;
+	packet[39] = ++wf_seq;
+	packet[42] = 3;                                         /* S2D_INDEX_CMD_H2N_H2C */
+	if (length != 0) {
+		memcpy(packet + 64, payload, length);
+	}
+	while (total & 3) {
+		packet[total++] = 0;
+	}
+	*sequence = wf_seq;
+	txd[0] = (uint32_t)(WF_DMA_PHYS + WF_CMD_BUF + slot * 0x1000);
+	txd[2] = 0;
+	txd[3] = 0;
+	txd[1] = (total & 0x3fff) << 16 | (1u << 30);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wf_cmd_cpu = (wf_cmd_cpu + 1) % WF_CMD_SLOTS;
+	wf_wr(WF_TX_RING(WF_CMD_RING, 8), wf_cmd_cpu);
+	for (unsigned i = 0; i < 20000; i++) {
+		if (wf_rd(WF_TX_RING(WF_CMD_RING, 0xc)) == wf_cmd_cpu) {
+			return true;
+		}
+		delay(5);
+	}
+	return false;
+}
+
+static void
+connsys_wifi_commands(void)
+{
+	static uint8_t query[116];                          /* sizeof(struct EVENT_NIC_CAPABILITY): the answer's room */
+	uint8_t event[200], sequence = 0;
+	uint32_t length = 0;
+	char date[17] = "";
+
+	say("connsys: step 9: the command channel (TX ring 15): CMD_ID_GET_NIC_CAPABILITY\n");
+	if (!wf_command(0x80, false, query, sizeof(query), &sequence)) {
+		say("connsys: step 9: the command was not taken by the DMA (TX ring 15 CPU %u DMA %u, GLO_CFG %#x)\n",
+		    wf_rd(WF_TX_RING(WF_CMD_RING, 8)), wf_rd(WF_TX_RING(WF_CMD_RING, 0xc)), wf_rd(WF_GLO_CFG));
+		return;
+	}
+	for (unsigned tries = 0; tries < 8; tries++) {
+		if (!wf_event(event, sizeof(event), &length, 1000)) {
+			say("connsys: step 9: no event in 1 s (RX ring 1 DMA index %u, CPU index %u, INT_STA %#x)\n",
+			    wf_rd(WF_RX_RING(WF_EVENT_RING, 0xc)), wf_rx_cpu, wf_rd(WF_INT_STA));
+			return;
+		}
+		if (length < 32 || event[24] != 0x01) {
+			say("connsys: step 9: an event of %u bytes, id %#x, sequence %u (not the capability; skipped)\n", length,
+			    length > 24 ? event[24] : 0, length > 25 ? event[25] : 0);
+			continue;
+		}
+		break;
+	}
+	if (length < 32 + 36 || event[24] != 0x01) {
+		say("connsys: step 9: no capability event\n");
+		return;
+	}
+	memcpy(date, event + 32 + 20, 16);
+	say("connsys: step 9: THE FIRMWARE ANSWERS: capability (sequence %u, sent %u): product %#x, firmware version %#x, "
+	    "5 GHz %s, efuse %s, RF version %u, PHY %u, RF calibration %s, baseband calibration %s, date %s; MAC address "
+	    "%s (not logged)\n", event[25], sequence, event[32] | event[33] << 8, event[34] | event[35] << 8,
+	    event[38] ? "disabled" : "on", event[39] ? "used" : "not used", event[48], event[49],
+	    event[50] ? "FAILED" : "fine", event[51] ? "FAILED" : "fine", date,
+	    (event[40] | event[41] | event[42] | event[43] | event[44] | event[45]) ? "given" : "zero");
+}
+
+static uint32_t wifi_steps;
+
 static void
 connsys_wifi(void)
 {
@@ -1134,9 +1266,11 @@ connsys_wifi(void)
 	for (unsigned i = 0; i < 200; i++) {
 		sync = *(volatile uint32_t *)wf_sync;
 		if ((sync & 6u) == 6u) {
-			say("connsys: step 8: THE WI-FI FIRMWARE RUNS: ready bits set (SW_SYNC0 %#x) after %u ms -- next is its "
-			    "command channel (TX ring 15) and the scan\n", sync, i * 10);
+			say("connsys: step 8: THE WI-FI FIRMWARE RUNS: ready bits set (SW_SYNC0 %#x) after %u ms\n", sync, i * 10);
 			wf_wr(WF_GLO_CFG, wf_rd(WF_GLO_CFG) & ~(1u << 9));          /* download mode off */
+			if (wifi_steps >= 9) {
+				connsys_wifi_commands();
+			}
 			return;
 		}
 		delay(10000);
@@ -1180,6 +1314,7 @@ connsys_wmt(uint32_t steps)
 	if (steps >= 7) {
 		connsys_wmt_init();
 		if (steps >= 8 && wmt_last_length >= 6 && wmt_last[4] == 0x00 && wmt_last[5] == 0x01) {
+			wifi_steps = steps;
 			connsys_wifi();
 		}
 	}
