@@ -13,13 +13,23 @@
  * UIKit's provider classes that answer "which provider for this screen" (a selector with "ForScreen" in
  * it that returns a class) are wrapped, and where they answer none, the iPhone X's provider
  * (_UIStatusBarVisualProvider_Split1125 in iOS 16, Split58 before) is the answer. Which methods it wrapped, it says on the console.
+ *
+ * The wallpaper, too (in PosterBoard, its poster extensions -- CollectionsPoster draws iOS 16's own -- and
+ * PaperBoard, named in inject.conf beside "*.app"): iOS 16's wallpapers come for @3x screens only, and on one
+ * at 2x WallpaperKit finds none of them ("No compatible wallpaper found on disk (wallpaperIdentifier:
+ * '7400' ...)") and the space behind the icons stays black. -[NSUserDefaults
+ * wk_ignoreLogicalScreenClassForWallpaperBundle], WallpaperKit's own switch for that, answers YES here --
+ * as on the Infinix Hot 20's port (hakios-mt6768, docs/x6826b-wallpaper.md, run 256). WallpaperKit may come
+ * in after this library: the method is looked for as every image is added.
  */
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -89,6 +99,29 @@ wrap_class_methods(const char *class_name)
 	free(methods);
 }
 
+static bool wallpaper_done;
+
+static BOOL
+answer_yes(__unused id self, __unused SEL selector)
+{
+	return YES;
+}
+
+static void
+wallpaper_look(__unused const struct mach_header *header, __unused intptr_t slide)
+{
+	Class defaults;
+	Method method;
+
+	if (wallpaper_done || (defaults = objc_getClass("NSUserDefaults")) == Nil ||
+	    (method = class_getInstanceMethod(defaults, sel_registerName("wk_ignoreLogicalScreenClassForWallpaperBundle"))) == NULL) {
+		return;
+	}
+	wallpaper_done = true;
+	method_setImplementation(method, (IMP)answer_yes);
+	say("-[NSUserDefaults wk_ignoreLogicalScreenClassForWallpaperBundle] answers YES: the @3x wallpapers do for this screen");
+}
+
 __attribute__((constructor))
 static void
 screen_init(void)
@@ -101,6 +134,7 @@ screen_init(void)
 	    (at != args && at[-1] != ' ')) {
 		return;
 	}
+	_dyld_register_func_for_add_image(wallpaper_look);
 	if (objc_getClass("UIScreen") == Nil) {
 		return;         /* no UIKit in this program */
 	}
