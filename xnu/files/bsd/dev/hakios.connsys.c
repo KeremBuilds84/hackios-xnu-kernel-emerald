@@ -673,6 +673,8 @@ stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 
 /* a WMT command and its event, said; true if the event begins as WMT expects it */
 static unsigned wmt_step = 5;
+static uint8_t wmt_last[40];
+static int wmt_last_length = -1;
 
 static bool
 wmt_command(const char *what, const uint8_t *command, unsigned length, const uint8_t *expected, unsigned expected_length)
@@ -703,6 +705,10 @@ wmt_command(const char *what, const uint8_t *command, unsigned length, const uin
 		    memcmp(answer, expected, expected_length) == 0 ? " (as WMT expects)" : " (NOT as WMT expects)");
 	}
 	say("connsys: step %u: %s\n", wmt_step, line);
+	wmt_last_length = got;
+	if (got > 0) {
+		memcpy(wmt_last, answer, (size_t)got < sizeof(wmt_last) ? (size_t)got : sizeof(wmt_last));
+	}
 	return got >= 0 && (unsigned)got >= expected_length && memcmp(answer, expected, expected_length) == 0;
 }
 
@@ -734,11 +740,20 @@ connsys_wmt_init(void)
 		return;
 	}
 	(void)wmt_command("FM strap", fm_strap, sizeof(fm_strap), fm_strap_done, sizeof(fm_strap_done));
+	/*
+	 * The calibration's event: WMT's table has it as 02 14 02 00 00 01 (status 0, "started"), but this firmware sends
+	 * the same with the calibration's results after it -- 02 14 2a 02 00 01 ..., 0x22a bytes (run of 31 October):
+	 * the length is not compared, the status (byte 4) and the sub-opcode (5) are
+	 */
 	stp_wait_ms = 5000;
-	if (wmt_command("RF calibration", calibrate, sizeof(calibrate), calibrate_done, sizeof(calibrate_done))) {
-		say("connsys: step 7: WMT's power-on done as on Android, the radio calibrated: next is the Wi-Fi driver (gen4m)\n");
-	}
+	(void)wmt_command("RF calibration", calibrate, sizeof(calibrate), calibrate_done, 2);
 	stp_wait_ms = 1000;
+	if (wmt_last_length >= 6 && wmt_last[4] == 0x00 && wmt_last[5] == 0x01) {
+		say("connsys: step 7: RF calibration done (status 0, %u bytes of results): WMT's power-on done as on Android -- "
+		    "next is the Wi-Fi driver (gen4m)\n", (unsigned)(wmt_last[2] | wmt_last[3] << 8));
+	} else {
+		say("connsys: step 7: the RF calibration did not end with status 0\n");
+	}
 }
 
 static void
