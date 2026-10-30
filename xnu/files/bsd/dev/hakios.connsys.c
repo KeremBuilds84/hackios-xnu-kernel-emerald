@@ -29,6 +29,7 @@
  *   4  as 3, with the firmware put into that EMI first (soc2_2_ram_mcu/bt/wifi_1d_1_hdr.bin from the image's
  *              fw/), as Android does it before the CPU is let go (below, connsys_firmware_in).
  *   5  BTIF set up, WMT's first command over STP (mandatory mode); 6  STP into its full mode (connsys_wmt below).
+ *   7  WMT's power-on: chip id, the A-die, FM's strap, the RF calibration (connsys_wmt_init).
  *
  * Next: the patch
  * (soc2_2_ram_mcu_1?_1_hdr.bin) and the Wi-Fi RAM code (soc2_2_ram_wifi / WIFI_RAM_CODE_soc2_2_1?_1),
@@ -476,6 +477,7 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 
 static vm_offset_t btif;
 static bool stp_full;
+static unsigned stp_wait_ms = 1000;     /* for an event's first byte (RF calibration takes longer) */
 static uint8_t stp_seq, stp_ack;
 
 static inline uint32_t
@@ -604,7 +606,7 @@ stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 	size_t used = strlen(heard);
 
 	for (;;) {
-		int b0 = connsys_btif_byte(1000), b1, b2, b3;
+		int b0 = connsys_btif_byte(stp_wait_ms), b1, b2, b3;
 		unsigned length;
 
 		if (b0 < 0) {
@@ -647,6 +649,8 @@ stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 }
 
 /* a WMT command and its event, said; true if the event begins as WMT expects it */
+static unsigned wmt_step = 5;
+
 static bool
 wmt_command(const char *what, const uint8_t *command, unsigned length, const uint8_t *expected, unsigned expected_length)
 {
@@ -675,8 +679,43 @@ wmt_command(const char *what, const uint8_t *command, unsigned length, const uin
 		snprintf(line + used, sizeof(line) - used, (unsigned)got >= expected_length &&
 		    memcmp(answer, expected, expected_length) == 0 ? " (as WMT expects)" : " (NOT as WMT expects)");
 	}
-	say("connsys: step %u: %s\n", stp_full || strncmp(line, "STP", 3) == 0 ? 6u : 5u, line);
+	say("connsys: step %u: %s\n", wmt_step, line);
 	return got >= 0 && (unsigned)got >= expected_length && memcmp(answer, expected, expected_length) == 0;
+}
+
+/*
+ * Step 7: the rest of WMT's power-on (mtk_wcn_soc_sw_init, core/wmt_ic_soc.c) up to the RF calibration, with
+ * mt6789's options (consys_get_options: OPT_DISABLE_ROM_PATCH_DWN -- no ROM patch, no reset command;
+ * pda_dl_patch_flag -- full mode as done above): the SoC's chip id told (WMT_SET_CHIP_ID_CMD, 0x6789,
+ * PLATFORM_SOC_CHIP), the A-die asked for (get_a_die_script; OPT_QUERY_ADIE -- its id in the event's last bytes),
+ * FM's strap (init_table_5_1, the table's own value), and the RF calibration started (calibration_table) and its
+ * end awaited. Left out for now: the coex tables (OPT_WIFI_LTE_COEX and the rest; settings, not bring-up) and
+ * wifi.cfg's settings. Wi-Fi's own power-on is not WMT's on a SoC: it is the gen4m driver's probe (wmt_func.c,
+ * wmt_func_wifi_on -> mtk_wcn_wlan_probe), the next part.
+ */
+static void
+connsys_wmt_init(void)
+{
+	static const uint8_t chip_id[] = { 0x01, 0x02, 0x05, 0x00, 0x11, 0x89, 0x67, 0x00, 0x00 };
+	static const uint8_t chip_id_done[] = { 0x02, 0x02, 0x01, 0x00, 0x00 };
+	static const uint8_t a_die[] = { 0x01, 0x02, 0x01, 0x00, 0x12 };
+	static const uint8_t a_die_done[] = { 0x02, 0x02, 0x05, 0x00, 0x00 };
+	static const uint8_t fm_strap[] = { 0x01, 0x05, 0x02, 0x00, 0x02, 0x02 };
+	static const uint8_t fm_strap_done[] = { 0x02, 0x05, 0x02, 0x00, 0x00, 0x02 };
+	static const uint8_t calibrate[] = { 0x01, 0x14, 0x01, 0x00, 0x01 };
+	static const uint8_t calibrate_done[] = { 0x02, 0x14, 0x02, 0x00, 0x00, 0x01 };
+
+	wmt_step = 7;
+	if (!wmt_command("WMT chip id 0x6789 told", chip_id, sizeof(chip_id), chip_id_done, sizeof(chip_id_done)) ||
+	    !wmt_command("A-die asked for (an MT6631 ends 31 66)", a_die, sizeof(a_die), a_die_done, sizeof(a_die_done))) {
+		return;
+	}
+	(void)wmt_command("FM strap", fm_strap, sizeof(fm_strap), fm_strap_done, sizeof(fm_strap_done));
+	stp_wait_ms = 5000;
+	if (wmt_command("RF calibration", calibrate, sizeof(calibrate), calibrate_done, sizeof(calibrate_done))) {
+		say("connsys: step 7: WMT's power-on done as on Android, the radio calibrated: next is the Wi-Fi driver (gen4m)\n");
+	}
+	stp_wait_ms = 1000;
 }
 
 static void
@@ -698,6 +737,7 @@ connsys_wmt(uint32_t steps)
 	if (!wmt_command("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read)) || steps < 6) {
 		return;
 	}
+	wmt_step = 6;
 	if (!wmt_command("STP defaults", query, sizeof(query), query_default, sizeof(query_default)) ||
 	    !wmt_command("STP set", set, sizeof(set), set_done, sizeof(set_done))) {
 		return;
@@ -706,8 +746,12 @@ connsys_wmt(uint32_t steps)
 	stp_seq = 0;
 	stp_ack = 0;
 	delay(10000);
-	if (wmt_command("full mode, STP asked again", query, sizeof(query), query_full, sizeof(query_full))) {
-		say("connsys: step 6: STP in its full mode, as on Android: the WMT channel works\n");
+	if (!wmt_command("full mode, STP asked again", query, sizeof(query), query_full, sizeof(query_full))) {
+		return;
+	}
+	say("connsys: step 6: STP in its full mode, as on Android: the WMT channel works\n");
+	if (steps >= 7) {
+		connsys_wmt_init();
 	}
 }
 
