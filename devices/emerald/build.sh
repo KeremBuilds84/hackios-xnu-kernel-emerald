@@ -21,11 +21,22 @@ K=xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bc
 if ! skip kernel; then
 	[ -d xnu-src/xnu-8796.121.2 ] || xnu/apply.sh
 	[ -x xnu-deps/host/bin/xnu-clang ] || xnu-deps/setup.sh
+	# xnu/apply.sh copies xnu/files into the tree once, when it makes it: what a pull changed there since
+	# would otherwise never reach the build (and a kernel with nothing to rebuild looked like a failed one).
+	# cp -a keeps the times, so only the files git changed are newer than their objects.
+	cp -a xnu/files/. xnu-src/xnu-8796.121.2/
 	touch out/.kernel-start
 	# the export check fails after the kernel is linked, on purpose (xnu/README.md): judge by the file
 	./xnu-build.sh -j"$(nproc)" -k > out/kernel-build.log 2>&1 || true
-	[ -f $K ] && [ $K -nt out/.kernel-start ] || die "kernel build failed, see out/kernel-build.log"
-	echo "build: kernel $(stat -c %s $K) bytes"
+	# (a compiler's or the linker's "error:"; make's own "*** ... Error" lines include the export check's)
+	if grep -qE "error:|symbol\(s\) not found" out/kernel-build.log || [ ! -f $K ]; then
+		die "kernel build failed, see out/kernel-build.log"
+	fi
+	if [ $K -nt out/.kernel-start ]; then
+		echo "build: kernel $(stat -c %s $K) bytes"
+	else
+		echo "build: kernel unchanged, $(stat -c %s $K) bytes (nothing in it to rebuild)"
+	fi
 fi
 
 if ! skip loader; then
