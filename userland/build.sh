@@ -417,6 +417,14 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 	# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
 	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
 fi
+# ... and emerald's Wi-Fi/Bluetooth firmware (MediaTek CONNSYS, bsd/dev/hakios.connsys.c, connsys=4): the MCU's, Bluetooth's
+# and Wi-Fi's RAM code for an MT6631 A-die ("1d"), from the phone's /vendor/firmware -- devices/emerald/pull-firmware.sh
+# puts it in ../fw-emerald/vendor-firmware (1.1 MB; the vendor's, never in the repository)
+for f in soc2_2_ram_mcu_1d_1_hdr.bin soc2_2_ram_bt_1d_1_hdr.bin soc2_2_ram_wifi_1d_1_hdr.bin; do
+	[ -f ../fw-emerald/vendor-firmware/$f ] || continue
+	mkdir -p root/fw
+	install -m 0644 ../fw-emerald/vendor-firmware/$f root/fw/
+done
 # ... and the vibration motor's waveforms, the phone's /vendor/firmware/aw8697_haptic.bin, from ../fw-haptic
 # (bsd/dev/hakios.haptic.c, haptic=3; 3.6 KB, the vendor's and not in the repository either)
 if [ -f ../fw-haptic/aw8697_haptic.bin ]; then
@@ -454,7 +462,7 @@ fi
 # git worktree add has none of it, and neither has one whose tools/new-workspace.sh predates the fw-*
 # loop there. Say what went in and what was not there to go in; what each one is for is above.
 fwhave= fwnone=
-for d in gpu wifi haptic camera audio; do
+for d in gpu wifi haptic camera audio emerald; do
 	if [ -d ../fw-$d ]; then fwhave="$fwhave $d"; else fwnone="$fwnone $d"; fi
 done
 echo "build.sh: fw/: $(ls -1 root/fw 2>/dev/null | wc -l) files from ../fw-*:${fwhave:- none present}${fwnone:+, absent:$fwnone}"

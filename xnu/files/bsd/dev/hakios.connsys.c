@@ -26,6 +26,9 @@
  *              time-out, the memory power-down delay; then the CPU's reset let go, and COM_REG0 polled for
  *              0x1d1e: the ROM in its idle loop ("cos_idle_loop"), ready for the patch.
  *
+ *   4  as 3, with the firmware put into that EMI first (soc2_2_ram_mcu/bt/wifi_1d_1_hdr.bin from the image's
+ *              fw/), as Android does it before the CPU is let go (below, connsys_firmware_in).
+ *
  * Next: the patch
  * (soc2_2_ram_mcu_1?_1_hdr.bin) and the Wi-Fi RAM code (soc2_2_ram_wifi / WIFI_RAM_CODE_soc2_2_1?_1),
  * "1d" or "1e" by the chip's hardware version, from the phone's own /vendor/firmware
@@ -41,8 +44,12 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
+#include <vm/memory_types.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);
 extern void loader_log_putc(char c);
 extern bool hakios_mtk_pmic_read(uint32_t address, uint16_t *value);
 extern bool hakios_mtk_pmic_write(uint32_t address, uint16_t value);
@@ -313,14 +320,71 @@ write_mask(vm_offset_t address, uint32_t value, uint32_t mask)
 	*(volatile uint32_t *)address = (*(volatile uint32_t *)address & ~mask) | (value & mask);
 }
 
+/*
+ * Step 4: the firmware into that memory before the CPU is let go -- Android does it inside
+ * polling_consys_chipid() (mt6789.c: consys_dl_rom_patch -> mtk_wcn_soc_rom_patch_dwn, core/wmt_ic_soc.c), between
+ * the chip id and the rest. Each soc2_2_ram_*_hdr.bin is a 48-byte struct wmt_rom_patch (core/include/wmt_core.h:
+ * date, platform "ALPS", hardware and software version, the address CONNSYS sees it at, its type) and the body,
+ * copied without the header to that address's offset in the EMI (its bits 8-23: 0xf0000000 is the EMI's start
+ * to CONNSYS; the low byte is not part of it -- the Infinix's port masks it the same way): MCU RAM code at 0,
+ * Bluetooth's at 0x170000, Wi-Fi's at 0x2a0000 (where the BT and Wi-Fi EMI entry addresses point, step 3).
+ * "1d" is the set for an MT6631 A-die (gen4m's kalGetFwFlavorByPlat, plat/mt6789: 0x6631 -> 'd', 0x6635 -> 'e').
+ * The files are the phone's /vendor/firmware ones, in the image's fw/ (userland/build.sh, from ../fw-emerald).
+ */
+static bool
+connsys_firmware_in(vm_offset_t emi)
+{
+	static const char *const files[] = {
+		"soc2_2_ram_mcu_1d_1_hdr.bin", "soc2_2_ram_bt_1d_1_hdr.bin", "soc2_2_ram_wifi_1d_1_hdr.bin",
+	};
+	const uint8_t *file = NULL;
+	uint64_t size = 0;
+
+	/* the RAM disks are there once the BSD side has started: wait for the image for a minute at most */
+	for (unsigned s = 0; s < 60 && (file = hakios_image_file("fw", files[0], &size, NULL)) == NULL; s++) {
+		delay_for_interval(1, NSEC_PER_SEC);
+	}
+	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+		uint32_t address, type, offset, length;
+		uint16_t hw, sw;
+
+		if (i > 0) {
+			file = hakios_image_file("fw", files[i], &size, NULL);
+		}
+		if (file == NULL || size <= 48) {
+			say("connsys: step 4: fw/%s is not in the image (the phone's /vendor/firmware into ../fw-emerald/vendor-firmware, "
+			    "then userland/build.sh): the CPU is not let go\n", files[i]);
+			return false;
+		}
+		memcpy(&hw, file + 20, 2);
+		memcpy(&sw, file + 22, 2);
+		memcpy(&address, file + 24, 4);
+		memcpy(&type, file + 28, 4);
+		offset = address & 0x00ffff00u;
+		length = (uint32_t)size - 48;
+		if ((address & 0xff000000u) != 0xf0000000u || offset + length > CONSYS_EMI_SIZE ||
+		    (offset < CONSYS_EMI_COREDUMP + CONSYS_EMI_COREDUMP_LEN && offset + length > CONSYS_EMI_COREDUMP)) {
+			say("connsys: step 4: %s: %u bytes at %#x do not fit the EMI: the CPU is not let go\n", files[i], length, address);
+			return false;
+		}
+		memcpy((void *)(emi + offset), file + 48, length);
+		say("connsys: step 4: %s (%.14s, %.4s, HW %#x SW %#x, type %#x): %u bytes at EMI+%#x (CONNSYS's %#x)\n", files[i],
+		    (const char *)file, (const char *)file + 16, hw, sw, type, length, offset, address);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return true;
+}
+
 static void
-connsys_start_cpu(vm_offset_t spm __unused)
+connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 {
 	vm_offset_t infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000), rgu = ml_io_map(TOP_RGU_PHYS, 0x100);
 	vm_offset_t gpio = ml_io_map(GPIO_PHYS, 0x1000), iocfg = ml_io_map(IOCFG_RT_PHYS, 0x1000);
 	vm_offset_t misc_on = ml_io_map(CONN_TOP_MISC_ON_PHYS, 0x1000), rgu_on = ml_io_map(CONN_RGU_ON_PHYS, 0x1000);
 	vm_offset_t hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000), mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000);
-	vm_offset_t emi = ml_io_map(CONSYS_EMI_PHYS, CONSYS_EMI_SIZE);
+	/* (from the kernel's map, not the I/O map: that one has 8 MB in all, and the Infinix's port found 4 MB at once
+	 * too much for it -- hakios-mt6768, run 308; write-combining, normal memory, as the firmware is copied in) */
+	vm_offset_t emi = ml_io_map_unmappable(CONSYS_EMI_PHYS, CONSYS_EMI_SIZE, VM_WIMG_WCOMB);
 	uint32_t idle = 0;
 	unsigned looks = 0;
 
@@ -336,6 +400,9 @@ connsys_start_cpu(vm_offset_t spm __unused)
 	say("connsys: EMI window %#x (%#lx, %lu KB), peripheral window %#x\n",
 	    *(volatile uint32_t *)(infra + INFRA_EMI_MAPPING), CONSYS_EMI_PHYS, CONSYS_EMI_SIZE / 1024,
 	    *(volatile uint32_t *)(infra + INFRA_PERI_MAPPING));
+	if (steps >= 4 && !connsys_firmware_in(emi)) {
+		return;
+	}
 
 	/* consys_set_if_pinmux_mt6789_gen(1): the D-die / A-die interface pins to mode 1, its SPI's driving */
 	write_mask(gpio + GPIO_MODE22, 0x11111110, 0x77777770);
@@ -417,7 +484,7 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		say("connsys: stopping after step 2 (connsys=%u): the CPU is let go with connsys=3\n", steps);
 		thread_terminate(current_thread());
 	}
-	connsys_start_cpu(spm);
+	connsys_start_cpu(spm, steps);
 	say("connsys: stopping after step 3 (connsys=%u)\n", steps);
 	thread_terminate(current_thread());
 }
