@@ -386,14 +386,22 @@ connsys_firmware_in(vm_offset_t emi)
 static bool
 connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 {
-	vm_offset_t infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000), rgu = ml_io_map(TOP_RGU_PHYS, 0x100);
-	vm_offset_t gpio = ml_io_map(GPIO_PHYS, 0x1000), iocfg = ml_io_map(IOCFG_RT_PHYS, 0x1000);
-	vm_offset_t misc_on = ml_io_map(CONN_TOP_MISC_ON_PHYS, 0x1000), rgu_on = ml_io_map(CONN_RGU_ON_PHYS, 0x1000);
-	vm_offset_t hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000), mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000);
-	/* (from the kernel's map, not the I/O map: that one has 8 MB in all, and the Infinix's port found 4 MB at once
-	 * too much for it -- hakios-mt6768, run 308; write-combining, normal memory, as the firmware is copied in) */
-	vm_offset_t emi = ml_io_map_unmappable(CONSYS_EMI_PHYS, CONSYS_EMI_SIZE, VM_WIMG_WCOMB);
+	/* (mapped once: this is done again when the power-on is) */
+	static vm_offset_t infra, rgu, gpio, iocfg, misc_on, rgu_on, hif_on, mcu, emi;
 
+	if (emi == 0) {
+		infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000);
+		rgu = ml_io_map(TOP_RGU_PHYS, 0x100);
+		gpio = ml_io_map(GPIO_PHYS, 0x1000);
+		iocfg = ml_io_map(IOCFG_RT_PHYS, 0x1000);
+		misc_on = ml_io_map(CONN_TOP_MISC_ON_PHYS, 0x1000);
+		rgu_on = ml_io_map(CONN_RGU_ON_PHYS, 0x1000);
+		hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000);
+		mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000);
+		/* (from the kernel's map, not the I/O map: that one has 8 MB in all, and the Infinix's port found 4 MB at
+		 * once too much for it -- hakios-mt6768, run 308; write-combining, normal memory, as the firmware is copied in) */
+		emi = ml_io_map_unmappable(CONSYS_EMI_PHYS, CONSYS_EMI_SIZE, VM_WIMG_WCOMB);
+	}
 	connsys_emi = emi;
 	uint32_t idle = 0;
 	unsigned looks = 0;
@@ -485,7 +493,7 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 
 static vm_offset_t btif;
 static bool stp_full;
-static unsigned stp_wait_ms = 1000;     /* for an event's first byte (RF calibration takes longer) */
+static unsigned stp_wait_ms = 2000;     /* for an event's first byte: WMT_LIB_RX_TIMEOUT (RF calibration longer) */
 static uint8_t stp_seq, stp_ack, stp_expected;
 
 static inline uint32_t
@@ -507,7 +515,9 @@ connsys_btif_init(void)
 
 	*(volatile uint32_t *)(infra + IFR0_CLR) = 1u << 31;     /* ifrao_btif ungated */
 	delay(10);
-	btif = ml_io_map(BTIF_PHYS, 0x1000);
+	if (btif == 0) {
+		btif = ml_io_map(BTIF_PHYS, 0x1000);
+	}
 	btif_wr(BTIF_FAKELCR, 0);                               /* normal mode */
 	btif_wr(BTIF_HANDSHAKE, btif_rd(BTIF_HANDSHAKE) | 1);   /* the new handshake */
 	btif_wr(BTIF_FIFOCTRL, 1u << 1);                        /* Rx FIFO cleared */
@@ -595,7 +605,8 @@ stp_send(const uint8_t *payload, unsigned length)
 	uint8_t frame[4 + 64 + 2];
 	uint16_t crc = stp_full ? stp_crc16(payload, length) : 0;
 
-	frame[0] = (uint8_t)(0x80 | (stp_seq << 3) | (stp_full ? stp_ack : 0));
+	/* (in mandatory mode stp_core.c's txseq never moves: every frame is sequence 0) */
+	frame[0] = (uint8_t)(0x80 | ((stp_full ? stp_seq : 0) << 3) | (stp_full ? stp_ack : 0));
 	frame[1] = (uint8_t)((4 << 4) | ((length >> 8) & 0xf));
 	frame[2] = (uint8_t)length;
 	frame[3] = stp_full ? (uint8_t)(frame[0] + frame[1] + frame[2]) : 0;
@@ -603,7 +614,9 @@ stp_send(const uint8_t *payload, unsigned length)
 	frame[4 + length] = (uint8_t)crc;
 	frame[5 + length] = (uint8_t)(crc >> 8);
 	connsys_btif_send(frame, 6 + length);
-	stp_seq = (stp_seq + 1) & 7;
+	if (stp_full) {
+		stp_seq = (stp_seq + 1) & 7;
+	}
 }
 
 /*
@@ -693,8 +706,14 @@ wmt_command(const char *what, const uint8_t *command, unsigned length, const uin
 	size_t used;
 
 	snprintf(line, sizeof(line), "%s:", what);
-	/* (on the Infinix the first command was answered at once, after a second wake-up, or not within 3 s: sent up to 5 times) */
-	for (unsigned try = 0; try < (stp_full ? 1 : 5); try++) {
+	/*
+	 * One try, as WMT does it (wmt_core_rx: 2 s, then the power-on fails and is done again from the start). Sent
+	 * again in place, as it was here first (the Infinix's 5 tries): run of 31 October 02:10 -- the first read not
+	 * answered in 1 s, the second answered, and after that CONNSYS answered nothing more (STP defaults: 5 x none);
+	 * the same in the run of 01:37. Now a command not answered is the end of this attempt (connsys_thread: the
+	 * CPU reset and everything from step 3 done again).
+	 */
+	for (unsigned try = 0; try < 1; try++) {
 		stp_send(command, length);
 		if ((got = stp_receive(answer, sizeof(answer), line, sizeof(line))) >= 0) {
 			break;
@@ -755,7 +774,7 @@ connsys_wmt_init(void)
 	 */
 	stp_wait_ms = 5000;
 	(void)wmt_command("RF calibration", calibrate, sizeof(calibrate), calibrate_done, 2);
-	stp_wait_ms = 1000;
+	stp_wait_ms = 2000;
 	if (wmt_last_length >= 6 && wmt_last[4] == 0x00 && wmt_last[5] == 0x01) {
 		say("connsys: step 7: RF calibration done (status 0, %u bytes of results): WMT's power-on done as on Android -- "
 		    "next is the Wi-Fi driver (gen4m)\n", (unsigned)(wmt_last[2] | wmt_last[3] << 8));
@@ -1576,7 +1595,7 @@ connsys_wifi(void)
 	say("connsys: step 8: Wi-Fi started, but its ready bits did not come in 2 s (SW_SYNC0 %#x)\n", *(volatile uint32_t *)wf_sync);
 }
 
-static void
+static bool
 connsys_wmt(uint32_t steps)
 {
 	/* wmt_core_hw_check: WMT_SET_REG_CMD, op 2 (read), 0x80000008 */
@@ -1591,14 +1610,21 @@ connsys_wmt(uint32_t steps)
 	static const uint8_t set_done[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x03 };
 	static const uint8_t query_full[] = { 0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xDB, 0x0E, 0x68, 0x01 };
 
+	stp_full = false;
+	stp_seq = 0;
+	stp_wait_ms = 2000;
+	wmt_step = 5;
 	connsys_btif_listen();
-	if (!wmt_command("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read)) || steps < 6) {
-		return;
+	if (!wmt_command("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read))) {
+		return false;
+	}
+	if (steps < 6) {
+		return true;
 	}
 	wmt_step = 6;
 	if (!wmt_command("STP defaults", query, sizeof(query), query_default, sizeof(query_default)) ||
 	    !wmt_command("STP set", set, sizeof(set), set_done, sizeof(set_done))) {
-		return;
+		return false;
 	}
 	stp_full = true;
 	stp_seq = 0;
@@ -1606,7 +1632,7 @@ connsys_wmt(uint32_t steps)
 	stp_expected = 0;
 	delay(10000);
 	if (!wmt_command("full mode, STP asked again", query, sizeof(query), query_full, sizeof(query_full))) {
-		return;
+		return false;
 	}
 	say("connsys: step 6: STP in its full mode, as on Android: the WMT channel works\n");
 	if (steps >= 7) {
@@ -1616,6 +1642,22 @@ connsys_wmt(uint32_t steps)
 			connsys_wifi();
 		}
 	}
+	return true;
+}
+
+/*
+ * The power-on done again, as WMT does it when wmt_core_stp_init fails: here not the whole domain off and on, but
+ * CONNSYS's CPU put back in its software reset (consys_hw_reset_bit_set(1), and the host side's too), BTIF's FIFOs
+ * cleared, and step 3 from the start -- the firmware copied in again, the CPU let go to its ROM's idle loop.
+ */
+static void
+connsys_cpu_reset(void)
+{
+	vm_offset_t rgu = ml_io_map(TOP_RGU_PHYS, 0x100), hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000);
+
+	write_mask(rgu + RGU_WDT_SWSYSRST, 0x88001000, 0xff001000);
+	clear_bits(hif_on + HIF_ON_CFG_RSV, 1u << 7);
+	delay(10000);
 }
 
 static void
@@ -1660,7 +1702,15 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	if (connsys_start_cpu(spm, steps) && steps >= 5) {
-		connsys_wmt(steps);
+		for (unsigned attempt = 2; !connsys_wmt(steps) && attempt <= 3; attempt++) {
+			say("connsys: the command channel did not come up: CONNSYS's CPU reset and started again, attempt %u of 3 "
+			    "(as WMT's power-on is done again on Android)\n", attempt);
+			connsys_cpu_reset();
+			connsys_btif_init();
+			if (!connsys_start_cpu(spm, steps)) {
+				break;
+			}
+		}
 	}
 	say("connsys: stopping (connsys=%u)\n", steps);
 	thread_terminate(current_thread());
