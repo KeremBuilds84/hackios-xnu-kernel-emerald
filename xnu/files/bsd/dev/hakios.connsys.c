@@ -28,6 +28,7 @@
  *
  *   4  as 3, with the firmware put into that EMI first (soc2_2_ram_mcu/bt/wifi_1d_1_hdr.bin from the image's
  *              fw/), as Android does it before the CPU is let go (below, connsys_firmware_in).
+ *   5  BTIF set up, WMT's first command over STP (mandatory mode); 6  STP into its full mode (connsys_wmt below).
  *
  * Next: the patch
  * (soc2_2_ram_mcu_1?_1_hdr.bin) and the Wi-Fi RAM code (soc2_2_ram_wifi / WIFI_RAM_CODE_soc2_2_1?_1),
@@ -375,7 +376,7 @@ connsys_firmware_in(vm_offset_t emi)
 	return true;
 }
 
-static void
+static bool
 connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 {
 	vm_offset_t infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000), rgu = ml_io_map(TOP_RGU_PHYS, 0x100);
@@ -401,7 +402,7 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 	    *(volatile uint32_t *)(infra + INFRA_EMI_MAPPING), CONSYS_EMI_PHYS, CONSYS_EMI_SIZE / 1024,
 	    *(volatile uint32_t *)(infra + INFRA_PERI_MAPPING));
 	if (steps >= 4 && !connsys_firmware_in(emi)) {
-		return;
+		return false;
 	}
 
 	/* consys_set_if_pinmux_mt6789_gen(1): the D-die / A-die interface pins to mode 1, its SPI's driving */
@@ -444,6 +445,270 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 	say("connsys: COM_REG0 %#x (%s after %u look(s)); 0x1800216c %#x, CPU PC %#x\n", idle,
 	    idle == 0x1d1e ? "the ROM is in its idle loop" : "NOT the idle loop, expected 0x1d1e", looks,
 	    *(volatile uint32_t *)(mcu + MCU_DEBUG_16C), *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR));
+	return idle == 0x1d1e;
+}
+
+/* ---- steps 5 and 6: BTIF, STP and WMT -- the command channel to CONNSYS --------------------------------- *
+ *
+ * Ported from the Infinix Hot 20's port (hakios-mt6768, kernel/bsd/dev/redwood_connsys.c, steps 6-8, runs
+ * 313-319: CONNSYS answered there), which follows MediaTek's own code: BTIF is the UART-like bridge WMT talks to
+ * CONNSYS through (btif@1100c000 -- the same address in this phone's device tree, its clock the same gate:
+ * infracfg_ao IFR0 bit 31, "ifrao_btif" in clk-mt6789-bus.c), STP the framing on it, WMT the commands
+ * (common_main/core/wmt_ic_soc.c: the same tables on mt6789 as on mt6768).
+ *
+ *   5  BTIF's clock on and the bridge set up before CONNSYS is powered (hal_btif_hw_init), then -- once the ROM
+ *      is in its idle loop -- what CONNSYS says by itself listened to for a second, and WMT's first question
+ *      (wmt_core_hw_check): a read of 0x80000008, in STP's "mandatory" mode, answered with event 0x08.
+ *   6  STP into its full mode as _wmt_soc_mode_ctrl does it (init_table_1_2, init_table_4, the host switched,
+ *      init_table_5), each answer compared with the one WMT expects.
+ */
+#define BTIF_PHYS               0x1100c000UL
+#define BTIF_RBR_THR            0x00
+#define BTIF_IER                0x04
+#define BTIF_FIFOCTRL           0x08
+#define BTIF_FAKELCR            0x0c
+#define BTIF_LSR                0x14            /* bit 0 data in, bit 6 Tx FIFO empty */
+#define BTIF_DMA_EN             0x4c
+#define BTIF_WAK                0x64
+#define BTIF_HANDSHAKE          0x6c
+#define IFR0_CLR                0x84
+#define IFR0_STA                0x90
+
+static vm_offset_t btif;
+static bool stp_full;
+static uint8_t stp_seq, stp_ack;
+
+static inline uint32_t
+btif_rd(uint32_t offset)
+{
+	return *(volatile uint32_t *)(btif + offset);
+}
+
+static inline void
+btif_wr(uint32_t offset, uint32_t value)
+{
+	*(volatile uint32_t *)(btif + offset) = value;
+}
+
+static void
+connsys_btif_init(void)
+{
+	vm_offset_t infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000);
+
+	*(volatile uint32_t *)(infra + IFR0_CLR) = 1u << 31;     /* ifrao_btif ungated */
+	delay(10);
+	btif = ml_io_map(BTIF_PHYS, 0x1000);
+	btif_wr(BTIF_FAKELCR, 0);                               /* normal mode */
+	btif_wr(BTIF_HANDSHAKE, btif_rd(BTIF_HANDSHAKE) | 1);   /* the new handshake */
+	btif_wr(BTIF_FIFOCTRL, 1u << 1);                        /* Rx FIFO cleared */
+	btif_wr(BTIF_FIFOCTRL, 0);
+	btif_wr(BTIF_FIFOCTRL, 1u << 2);                        /* ... and Tx */
+	btif_wr(BTIF_FIFOCTRL, 0);
+	btif_wr(BTIF_DMA_EN, 1u << 2);                          /* no DMA, auto-reset */
+	btif_wr(BTIF_IER, 0);                                   /* no interrupts: polled */
+	say("connsys: step 5: BTIF on: clock gates %#x (bit 31 = BTIF off), LSR %#x\n",
+	    *(volatile uint32_t *)(infra + IFR0_STA), btif_rd(BTIF_LSR));
+}
+
+static void
+connsys_btif_listen(void)
+{
+	char line[220];
+	size_t used = (size_t)snprintf(line, sizeof(line), "connsys: step 5: BTIF in a second:");
+	unsigned got = 0;
+
+	for (unsigned t = 0; t < 1000 && got < 48; t++) {
+		while ((btif_rd(BTIF_LSR) & 1) && got < 48) {
+			used += (size_t)snprintf(line + used, sizeof(line) - used, " %02x", btif_rd(BTIF_RBR_THR) & 0xff);
+			got++;
+		}
+		delay(1000);
+	}
+	if (got == 0) {
+		snprintf(line + used, sizeof(line) - used, " nothing (LSR %#x)", btif_rd(BTIF_LSR));
+	}
+	say("%s\n", line);
+}
+
+/* CONNSYS woken as hal_btif_raise_wak_sig does it, then the bytes 16 at a time, each time the Tx FIFO is empty */
+static void
+connsys_btif_send(const uint8_t *bytes, unsigned length)
+{
+	btif_wr(BTIF_WAK, btif_rd(BTIF_WAK) & ~1u);
+	delay(150);
+	btif_wr(BTIF_WAK, btif_rd(BTIF_WAK) | 1u);
+	delay(1000);
+	for (unsigned at = 0; at < length;) {
+		for (unsigned t = 0; t < 1000 && !(btif_rd(BTIF_LSR) & (1u << 6)); t++) {
+			delay(10);
+		}
+		for (unsigned n = 0; n < 16 && at < length; n++, at++) {
+			*(volatile uint8_t *)(btif + BTIF_RBR_THR) = bytes[at];
+		}
+	}
+}
+
+static int
+connsys_btif_byte(unsigned wait_ms)
+{
+	for (unsigned t = 0; t <= wait_ms * 10; t++) {
+		if (btif_rd(BTIF_LSR) & 1) {
+			return (int)(btif_rd(BTIF_RBR_THR) & 0xff);
+		}
+		delay(100);
+	}
+	return -1;
+}
+
+/* the kernel's crc16 (0xA001 reflected, from 0), as stp_core.c uses it */
+static uint16_t
+stp_crc16(const uint8_t *bytes, unsigned length)
+{
+	uint16_t crc = 0;
+
+	for (unsigned i = 0; i < length; i++) {
+		crc ^= bytes[i];
+		for (int bit = 0; bit < 8; bit++) {
+			crc = (crc & 1) ? (uint16_t)((crc >> 1) ^ 0xA001) : (uint16_t)(crc >> 1);
+		}
+	}
+	return crc;
+}
+
+/*
+ * One STP frame of WMT's (task 4): 0x80 + seq << 3 (+ ack in full mode), the task << 4 + the length's high bits,
+ * its low byte, and 0 -- or in full mode the sum of those three; the payload; its CRC-16 (00 00 in mandatory mode)
+ */
+static void
+stp_send(const uint8_t *payload, unsigned length)
+{
+	uint8_t frame[4 + 64 + 2];
+	uint16_t crc = stp_full ? stp_crc16(payload, length) : 0;
+
+	frame[0] = (uint8_t)(0x80 | (stp_seq << 3) | (stp_full ? stp_ack : 0));
+	frame[1] = (uint8_t)((4 << 4) | ((length >> 8) & 0xf));
+	frame[2] = (uint8_t)length;
+	frame[3] = stp_full ? (uint8_t)(frame[0] + frame[1] + frame[2]) : 0;
+	memcpy(frame + 4, payload, length);
+	frame[4 + length] = (uint8_t)crc;
+	frame[5 + length] = (uint8_t)(crc >> 8);
+	connsys_btif_send(frame, 6 + length);
+	stp_seq = (stp_seq + 1) & 7;
+}
+
+/* the next frame with a payload (CONNSYS's header-only acks noted and skipped); its payload's length, or -1.
+ * In full mode a frame with a payload is answered with a header-only one carrying the next ack (stp_send_ack). */
+static int
+stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
+{
+	size_t used = strlen(heard);
+
+	for (;;) {
+		int b0 = connsys_btif_byte(1000), b1, b2, b3;
+		unsigned length;
+
+		if (b0 < 0) {
+			return -1;
+		}
+		if (b0 == 0x55 || !(b0 & 0x80) || (b0 & 0x40)) {
+			used += (size_t)snprintf(heard + used, heard_room - used, " ?%02x", b0);
+			continue;
+		}
+		if ((b1 = connsys_btif_byte(50)) < 0 || (b2 = connsys_btif_byte(50)) < 0 || (b3 = connsys_btif_byte(50)) < 0) {
+			return -1;
+		}
+		length = ((unsigned)(b1 & 0xf) << 8) | (unsigned)b2;
+		if (length == 0) {
+			used += (size_t)snprintf(heard + used, heard_room - used, " [ack %u]", b0 & 7);
+			continue;
+		}
+		for (unsigned i = 0; i < length + 2; i++) {
+			int b = connsys_btif_byte(50);
+
+			if (b < 0) {
+				return -1;
+			}
+			if (i < length && i < room) {
+				payload[i] = (uint8_t)b;
+			}
+		}
+		if (stp_full) {
+			uint8_t ack[4];
+
+			stp_ack = (uint8_t)((((b0 >> 3) & 7) + 1) & 7);
+			ack[0] = (uint8_t)(0x80 | stp_ack);
+			ack[1] = 0;
+			ack[2] = 0;
+			ack[3] = ack[0];
+			connsys_btif_send(ack, 4);
+		}
+		return (int)(length < room ? length : room);
+	}
+}
+
+/* a WMT command and its event, said; true if the event begins as WMT expects it */
+static bool
+wmt_command(const char *what, const uint8_t *command, unsigned length, const uint8_t *expected, unsigned expected_length)
+{
+	char line[240];
+	uint8_t answer[40];
+	int got = -1;
+	size_t used;
+
+	snprintf(line, sizeof(line), "%s:", what);
+	/* (on the Infinix the first command was answered at once, after a second wake-up, or not within 3 s: sent up to 5 times) */
+	for (unsigned try = 0; try < (stp_full ? 1 : 5); try++) {
+		stp_send(command, length);
+		if ((got = stp_receive(answer, sizeof(answer), line, sizeof(line))) >= 0) {
+			break;
+		}
+		strlcat(line, " .", sizeof(line));
+	}
+	used = strlen(line);
+	if (got < 0) {
+		snprintf(line + used, sizeof(line) - used, " no answer (LSR %#x)", btif_rd(BTIF_LSR));
+	}
+	for (int i = 0; i < got; i++) {
+		used += (size_t)snprintf(line + used, sizeof(line) - used, " %02x", answer[i]);
+	}
+	if (got >= 0) {
+		snprintf(line + used, sizeof(line) - used, (unsigned)got >= expected_length &&
+		    memcmp(answer, expected, expected_length) == 0 ? " (as WMT expects)" : " (NOT as WMT expects)");
+	}
+	say("connsys: step %u: %s\n", stp_full || strncmp(line, "STP", 3) == 0 ? 6u : 5u, line);
+	return got >= 0 && (unsigned)got >= expected_length && memcmp(answer, expected, expected_length) == 0;
+}
+
+static void
+connsys_wmt(uint32_t steps)
+{
+	/* wmt_core_hw_check: WMT_SET_REG_CMD, op 2 (read), 0x80000008 */
+	static const uint8_t chip_id[] = {
+		0x01, 0x08, 0x10, 0x00, 0x02, 0x01, 0x00, 0x01, 0x08, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+	};
+	static const uint8_t chip_id_read[] = { 0x02, 0x08, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x80 };
+	/* wmt_ic_soc.c: WMT_QUERY_STP_CMD / _EVT_DEFAULT, WMT_SET_STP_CMD / _EVT, WMT_QUERY_STP_EVT */
+	static const uint8_t query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
+	static const uint8_t query_default[] = { 0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0x11, 0x00, 0x00, 0x00 };
+	static const uint8_t set[] = { 0x01, 0x04, 0x05, 0x00, 0x03, 0xDB, 0x0E, 0x68, 0x01 };
+	static const uint8_t set_done[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x03 };
+	static const uint8_t query_full[] = { 0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xDB, 0x0E, 0x68, 0x01 };
+
+	connsys_btif_listen();
+	if (!wmt_command("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read)) || steps < 6) {
+		return;
+	}
+	if (!wmt_command("STP defaults", query, sizeof(query), query_default, sizeof(query_default)) ||
+	    !wmt_command("STP set", set, sizeof(set), set_done, sizeof(set_done))) {
+		return;
+	}
+	stp_full = true;
+	stp_seq = 0;
+	stp_ack = 0;
+	delay(10000);
+	if (wmt_command("full mode, STP asked again", query, sizeof(query), query_full, sizeof(query_full))) {
+		say("connsys: step 6: STP in its full mode, as on Android: the WMT channel works\n");
+	}
 }
 
 static void
@@ -476,6 +741,9 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	PE_parse_boot_argn("connsys_coclock", &coclock, sizeof(coclock));
+	if (steps >= 5) {
+		connsys_btif_init();            /* before CONNSYS is powered, as Android does it */
+	}
 	if (!connsys_power_on(spm)) {
 		say("connsys: stopping: the power-on did not end as it should\n");
 		thread_terminate(current_thread());
@@ -484,8 +752,10 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		say("connsys: stopping after step 2 (connsys=%u): the CPU is let go with connsys=3\n", steps);
 		thread_terminate(current_thread());
 	}
-	connsys_start_cpu(spm, steps);
-	say("connsys: stopping after step 3 (connsys=%u)\n", steps);
+	if (connsys_start_cpu(spm, steps) && steps >= 5) {
+		connsys_wmt(steps);
+	}
+	say("connsys: stopping (connsys=%u)\n", steps);
 	thread_terminate(current_thread());
 }
 
