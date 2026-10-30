@@ -550,14 +550,22 @@ connsys_btif_listen(void)
 	say("%s\n", line);
 }
 
-/* CONNSYS woken as hal_btif_raise_wak_sig does it, then the bytes 16 at a time, each time the Tx FIFO is empty */
+/*
+ * CONNSYS woken as hal_btif_raise_wak_sig does it, then the bytes 16 at a time, each time the Tx FIFO is empty.
+ * The first time 20 ms after the wake-up instead of 1: CONNSYS's side wakes from its idle loop on that edge (its
+ * clock from the XO, co-clock here), and runs of 31 October (01:37, 02:10, 02:40) lost the very first frame now and
+ * then while every later one arrived -- a frame sent before it was awake.
+ */
+static bool btif_woken;
+
 static void
 connsys_btif_send(const uint8_t *bytes, unsigned length)
 {
 	btif_wr(BTIF_WAK, btif_rd(BTIF_WAK) & ~1u);
 	delay(150);
 	btif_wr(BTIF_WAK, btif_rd(BTIF_WAK) | 1u);
-	delay(1000);
+	delay(btif_woken ? 1000 : 20000);
+	btif_woken = true;
 	for (unsigned at = 0; at < length;) {
 		for (unsigned t = 0; t < 1000 && !(btif_rd(BTIF_LSR) & (1u << 6)); t++) {
 			delay(10);
@@ -1286,8 +1294,13 @@ struct wf_heard {
 static struct wf_heard wf_networks[48];
 static unsigned wf_network_count, wf_frames, wf_other_frames;
 
-/* one frame of RX ring 0, if it is a beacon or a probe response of a network not heard yet: said */
-static void
+/*
+ * one frame of RX ring 0, if it is a beacon or a probe response of a network not heard yet: said. True if it is
+ * EVENT_ID_SCAN_DONE instead (an event on the frames' ring: gen4m reads both kinds from either ring)
+ */
+static bool wf_scan_done_on_ring0;
+
+static bool
 wf_scan_frame(const uint8_t *frame, uint32_t length)
 {
 	uint16_t type_half = (uint16_t)(frame[2] | frame[3] << 8);
@@ -1300,9 +1313,13 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 	struct wf_heard *seen = NULL;
 
 	wf_frames++;
+	if (length > 26 && packet == 7 && frame[24] == EVENT_ID_SCAN_DONE) {   /* RX_PKT_TYPE_SW_DEFINED: an event */
+		say("connsys: step 10: EVENT_ID_SCAN_DONE on RX ring 0 (sequence %u)\n", length > 32 ? frame[32] : 0);
+		return true;
+	}
 	if (length < 20 || packet != 2) {                       /* RX_PKT_TYPE_RX_DATA */
 		wf_other_frames++;
-		return;
+		return false;
 	}
 	if (groups & (1u << 3)) {                               /* group 4 */
 		at += 16;
@@ -1331,12 +1348,12 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 	}
 	if (at + header_length + 12 > length) {
 		wf_other_frames++;
-		return;
+		return false;
 	}
 	header = frame + at;
 	if ((header[0] & 0xfc) != 0x80 && (header[0] & 0xfc) != 0x50) {       /* beacon, probe response */
 		wf_other_frames++;
-		return;
+		return false;
 	}
 	for (unsigned i = 0; i < wf_network_count; i++) {
 		if (memcmp(wf_networks[i].bssid, header + 16, 6) == 0) {
@@ -1345,7 +1362,7 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 		}
 	}
 	if (seen != NULL) {
-		return;
+		return false;
 	}
 	ie = header + header_length + 12;                       /* timestamp, interval, capability */
 	end = frame + length;
@@ -1362,12 +1379,13 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 		}
 		ie += 2 + ie[1];
 	}
-	if (wf_network_count < sizeof(wf_networks) / sizeof(wf_networks[0])) {
-		seen = &wf_networks[wf_network_count++];
-		memcpy(seen->bssid, header + 16, 6);
-		seen->channel = (uint8_t)channel;
-		seen->rssi = (int8_t)rssi;
+	if (wf_network_count >= sizeof(wf_networks) / sizeof(wf_networks[0])) {
+		return false;                                   /* (the table full: not said again and again) */
 	}
+	seen = &wf_networks[wf_network_count++];
+	memcpy(seen->bssid, header + 16, 6);
+	seen->channel = (uint8_t)channel;
+	seen->rssi = (int8_t)rssi;
 	if (have_rssi) {
 		say("connsys: step 10: HEARD \"%s\" on channel %u, %d dBm (a %s)\n", ssid[0] ? ssid : "(hidden)", channel, rssi,
 		    (header[0] & 0xfc) == 0x80 ? "beacon" : "probe response");
@@ -1375,6 +1393,7 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 		say("connsys: step 10: HEARD \"%s\" on channel %u (a %s; no RX vector)\n", ssid[0] ? ssid : "(hidden)",
 		    channel, (header[0] & 0xfc) == 0x80 ? "beacon" : "probe response");
 	}
+	return false;
 }
 
 /* the frames waiting on RX ring 0, each looked at and the slot given back */
@@ -1400,7 +1419,9 @@ wf_scan_frames(void)
 		__asm__ volatile ("dsb sy" ::: "memory");
 		wf_data_cpu = slot;
 		wf_wr(WF_RX_RING(WF_DATA_RING, 8), wf_data_cpu);
-		wf_scan_frame(frame, got);
+		if (wf_scan_frame(frame, got)) {
+			wf_scan_done_on_ring0 = true;
+		}
 	}
 }
 
@@ -1460,8 +1481,14 @@ connsys_wifi_scan(void)
 		say("connsys: step 10: the scan request was not taken by the DMA\n");
 		return;
 	}
+	wf_scan_done_on_ring0 = false;
 	for (unsigned waited = 0; waited < 8000; waited += 100) {
 		wf_scan_frames();
+		if (wf_scan_done_on_ring0) {
+			say("connsys: step 10: SCAN DONE after about %u ms: %u network(s) heard, %u frame(s) on RX ring 0 (%u not "
+			    "beacons)\n", waited, wf_network_count, wf_frames, wf_other_frames);
+			return;
+		}
 		if (wf_event(event, sizeof(event), &length, 100)) {
 			if (length > 26 && event[24] == EVENT_ID_SCAN_DONE) {
 				wf_scan_frames();
