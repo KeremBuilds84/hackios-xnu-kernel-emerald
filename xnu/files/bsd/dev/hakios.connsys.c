@@ -478,7 +478,7 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 static vm_offset_t btif;
 static bool stp_full;
 static unsigned stp_wait_ms = 1000;     /* for an event's first byte (RF calibration takes longer) */
-static uint8_t stp_seq, stp_ack;
+static uint8_t stp_seq, stp_ack, stp_expected;
 
 static inline uint32_t
 btif_rd(uint32_t offset)
@@ -598,8 +598,15 @@ stp_send(const uint8_t *payload, unsigned length)
 	stp_seq = (stp_seq + 1) & 7;
 }
 
-/* the next frame with a payload (CONNSYS's header-only acks noted and skipped); its payload's length, or -1.
- * In full mode a frame with a payload is answered with a header-only one carrying the next ack (stp_send_ack). */
+/*
+ * The next frame with a payload (CONNSYS's header-only acks noted and skipped); its payload's length, or -1.
+ * In full mode a frame with a payload is answered with a header-only one carrying the ack -- and the ack is the
+ * SEQUENCE NUMBER OF THE FRAME RECEIVED, not the next one (stp_core.c: stp_process_packet sets
+ * sequence.txack = parser.seq, stp_send_ack sends it; txack starts at 7). An ack one ahead, as it was here
+ * first (and in the Infinix's port), acknowledges nothing: CONNSYS kept its frames, and when the RF
+ * calibration took long enough for its timer, sent its resync (7f 7f 7f 7f) and the oldest of them again.
+ * A frame that is not the one expected (sent again) is acknowledged again and skipped.
+ */
 static int
 stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 {
@@ -611,6 +618,14 @@ stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 
 		if (b0 < 0) {
 			return -1;
+		}
+		if (b0 == 0x7f) {
+			used += (size_t)snprintf(heard + used, heard_room - used, " [resync]");
+			while ((b0 = connsys_btif_byte(5)) == 0x7f) {
+			}
+			if (b0 < 0) {
+				continue;
+			}
 		}
 		if (b0 == 0x55 || !(b0 & 0x80) || (b0 & 0x40)) {
 			used += (size_t)snprintf(heard + used, heard_room - used, " ?%02x", b0);
@@ -635,14 +650,22 @@ stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 			}
 		}
 		if (stp_full) {
-			uint8_t ack[4];
+			uint8_t ack[4], seq = (uint8_t)((b0 >> 3) & 7);
+			bool again = seq != stp_expected;
 
-			stp_ack = (uint8_t)((((b0 >> 3) & 7) + 1) & 7);
+			if (!again) {
+				stp_ack = seq;
+				stp_expected = (uint8_t)((seq + 1) & 7);
+			}
 			ack[0] = (uint8_t)(0x80 | stp_ack);
 			ack[1] = 0;
 			ack[2] = 0;
 			ack[3] = ack[0];
 			connsys_btif_send(ack, 4);
+			if (again) {
+				used += (size_t)snprintf(heard + used, heard_room - used, " [seq %u again, skipped]", seq);
+				continue;
+			}
 		}
 		return (int)(length < room ? length : room);
 	}
@@ -744,7 +767,8 @@ connsys_wmt(uint32_t steps)
 	}
 	stp_full = true;
 	stp_seq = 0;
-	stp_ack = 0;
+	stp_ack = 7;            /* (stp_core.c: txseq 0, txack 7, expected_rxseq 0) */
+	stp_expected = 0;
 	delay(10000);
 	if (!wmt_command("full mode, STP asked again", query, sizeof(query), query_full, sizeof(query_full))) {
 		return;
