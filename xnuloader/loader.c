@@ -2512,7 +2512,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		 * what the kernel is seen to do goes there as it happens. That needs UEFI's services,
 		 * so until NOTE_SECONDS are over this core keeps its interrupts.
 		 */
-		if (!watching_only && seconds_since(started) >= noted + 2) {
+		if (seconds_since(started) < NOTE_SECONDS && seconds_since(started) >= noted + 2) {
 			noted = seconds_since(started);
 			if (PLAT->log_other_cpu) {
 				if (!arrived) {
@@ -2526,8 +2526,14 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		/*
 		 * After that this core only watches: no interrupts (the kernel reprograms the interrupt
 		 * controller's shared half; UEFI's handlers had better not run on top of that for long).
+		 * Where the log is Linux's ramoops zone (MediaTek) the notes are plain memory and need no
+		 * UEFI timer: interrupts go at once. There UEFI's own timer handlers read the PMIC through
+		 * the PMIC wrapper, the channel the kernel's buttons and supplies use from another core:
+		 * run of 31 October (connsys=9), 7 s in, a synchronous external abort on PWRAP_WACS2_RDATA
+		 * (FAR 0x100268a8) in a UEFI driver killed this core -- no more log, no return, a phone
+		 * frozen for good.
 		 */
-		if (!watching_only && seconds_since(started) >= NOTE_SECONDS) {
+		if (!watching_only && seconds_since(started) >= (PLAT->ramoops != 0 ? 0 : NOTE_SECONDS)) {
 			watching_only = 1;
 			daif = READ_SYSREG(DAIF);
 			__asm__ volatile ("msr daifset, #0xf");
