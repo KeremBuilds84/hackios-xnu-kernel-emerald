@@ -1901,12 +1901,14 @@ wf_ring_send(const uint8_t *txd, const uint8_t *payload, uint32_t length)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	wf_cmd_cpu = (wf_cmd_cpu + 1) % WF_CMD_SLOTS;
 	wf_wr(WF_TX_RING(WF_CMD_RING, 8), wf_cmd_cpu);
-	for (unsigned i = 0; i < 20000; i++) {
+	for (unsigned i = 0; i < 200000; i++) {
 		if (wf_rd(WF_TX_RING(WF_CMD_RING, 0xc)) == wf_cmd_cpu) {
 			return true;
 		}
 		delay(5);
 	}
+	say("connsys: TX ring 15 STUCK: CPU index %u, DMA index %u, GLO_CFG %#x, INT_STA %#x\n",
+	    wf_rd(WF_TX_RING(WF_CMD_RING, 8)), wf_rd(WF_TX_RING(WF_CMD_RING, 0xc)), wf_rd(WF_GLO_CFG), wf_rd(WF_INT_STA));
 	return false;
 }
 
@@ -1929,21 +1931,44 @@ wf_tx_management(const uint8_t *frame, uint32_t length)
 	return wf_ring_send(txd, frame, length);
 }
 
-/* an Ethernet frame (nic_txd_v1_compose_security_frame): the handshake's, and the data once joined */
+/*
+ * An Ethernet frame (the handshake's, and the data once joined), sent as an 802.11 data frame to the access point
+ * with the same TXD as the management frames. Run of 31 October 17:22: sent as gen4m's security frame (not 802.11,
+ * packet format 0) it left TX ring 15 stuck -- the DMA took nothing after it, the access point never saw message 2,
+ * and every command and scan after that failed. The management frames' way (802.11 normal, packet format
+ * "command", port MCU) had carried authentication and association: data goes the same way.
+ */
 static bool
-wf_tx_ethernet(const uint8_t *frame, uint32_t length, bool protect)
+wf_tx_ethernet(const uint8_t *ethernet, uint32_t length, bool protect)
 {
+	static uint8_t frame[24 + 8 + HAKIOS_NET_FRAME_MAX];
 	uint8_t txd[32] = { 0 };
-	uint16_t count = (uint16_t)(32 + length), limit = (uint16_t)(30u << 11 | (protect ? 2u : 0u));
+	uint16_t count, limit = (uint16_t)(30u << 11 | (protect ? 2u : 0u));
+	uint32_t total;
 
+	if (length < 14 || length > HAKIOS_NET_FRAME_MAX) {
+		return false;
+	}
+	bzero(frame, 24);
+	frame[0] = 0x08;                                        /* data */
+	frame[1] = (uint8_t)(0x01 | (protect ? 0x40 : 0));      /* to the DS; protected once the keys are in */
+	memcpy(frame + 4, wf_target.bssid, 6);
+	memcpy(frame + 10, wf_address, 6);
+	memcpy(frame + 16, ethernet, 6);                        /* the destination */
+	memcpy(frame + 24, "\xaa\xaa\x03\x00\x00\x00", 6);
+	memcpy(frame + 30, ethernet + 12, length - 12);         /* the type, the payload */
+	total = 24 + 6 + length - 12;
+	count = (uint16_t)(32 + total);
 	memcpy(txd, &count, 2);
-	txd[2] = (12 + 4) / 2;
-	txd[3] = 0x80 | 1u << 2;
+	txd[2] = (4 + 24 + 6) / 2;
+	txd[3] = 0x80 | 1u << 2;                                /* port MCU, queue MCU_Q1 */
 	txd[4] = WF_AP_WLAN;
-	txd[5] = 0x80 | 0u << 5 | 1u << 4;                      /* long format, not 802.11, Ethernet II */
+	txd[5] = 0x80 | 2u << 5 | 24 / 2;                       /* long format, 802.11 normal, 24 bytes of header */
+	txd[7] = 2;                                             /* TXD_PKT_FORMAT_COMMAND */
+	txd[8] = 2u << 4;                                       /* type data, subtype 0 */
 	txd[10] = 2000 / 32;
 	memcpy(txd + 12, &limit, 2);
-	return wf_ring_send(txd, frame, length);
+	return wf_ring_send(txd, frame, total);
 }
 
 static void
@@ -2009,6 +2034,9 @@ wf_rx_ethernet(const uint8_t *frame, uint32_t length)
 			reply[13] = 0x8e;
 			if (!wf_tx_ethernet(reply, 14 + reply_length, wf_keys)) {
 				say("connsys: join: the handshake's answer was not taken by the DMA\n");
+			} else {
+				say("connsys: join: the handshake's answer went out (%u bytes, as an 802.11 data frame)\n",
+				    reply_length);
 			}
 		}
 		say("connsys: join: the handshake: a message of %u bytes: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
@@ -2408,7 +2436,8 @@ wf_join_locked(const struct hakios_sta_join *what)
 		wf_wpa.rsn = wf_rsn;
 		wf_wpa.rsn_length = 22;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-		say("connsys: join: the key of the name and the passphrase: %llu ms\n", ns / 1000000);
+		say("connsys: join: the key: %s (%u bytes of passphrase), %llu ms\n", what->passphrase_length != 0 ?
+		    "made of the name and the passphrase here" : "given by iOS as it is", what->passphrase_length, ns / 1000000);
 	}
 	wf_handshake = LX_WPA_NOTHING;
 	wf_keys = false;
