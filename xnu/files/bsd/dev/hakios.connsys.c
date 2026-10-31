@@ -184,6 +184,7 @@ clear_bits(vm_offset_t address, uint32_t bits)
  * boot-arg connsys_coclock=1 for a phone whose WMT_SOC.cfg says 1.
  */
 static uint32_t coclock;
+static bool connsys_osc_no_ack;               /* (a power-on done again: connsys_thread) */
 
 static void
 connsys_supplies_on(void)
@@ -478,8 +479,19 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 	if (coclock) {
 		write_mask(misc_on + MISC_ON_OSC_CTL_2, 0x600, 0xff00);
 		write_mask(misc_on + MISC_ON_OSC_CTL, 0x708, 0xffff);
-		clear_bits(misc_on + MISC_ON_OSC_CTL_2, 1u << 0);
+		/*
+		 * "clear the source clock enable ack to XO state mask": from here CONNSYS waits for the 26 MHz's ack
+		 * (conn_srcclkena -> SPM / the PMIC's XO_WCN buffer) whenever it asks for its clock. Left masked in a
+		 * power-on done again (connsys_osc_no_ack): the bad boots of 31 October have its CPU stuck in its own
+		 * start (PC 0x21f66, cos_initialize_phase2) as if waiting for an ack that never comes.
+		 */
+		if (!connsys_osc_no_ack) {
+			clear_bits(misc_on + MISC_ON_OSC_CTL_2, 1u << 0);
+		}
 	}
+	say("connsys: oscillator: co-clock %u, the XO ack %s; OSC_CTL %#x, OSC_CTL_2 %#x\n", coclock,
+	    coclock && !connsys_osc_no_ack ? "waited for (Android's way)" : "not waited for",
+	    *(volatile uint32_t *)(misc_on + MISC_ON_OSC_CTL), *(volatile uint32_t *)(misc_on + MISC_ON_OSC_CTL_2));
 	/* consys_identify_adie_mt6789_gen(): an MT6631 */
 	set_bits(misc_on + MISC_ON_RSV, 1u << 8);
 	/* consys_bus_timeout_config_mt6789_gen(), consys_set_mcu_mem_pdn_delay_mt6789_gen() */
@@ -3032,8 +3044,13 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		connsys_power_off();
 		delay(500000);
 		btif_woken = false;
-		btif_first_wake_ms = attempt == 1 ? 500 : 2000;
-		say("connsys: the next power-on waits %u ms after the first wake edge\n", btif_first_wake_ms);
+		btif_first_wake_ms = 500;
+		/* the second power-on: the XO ack not waited for; the third: no co-clock at all (the platform's own 0) */
+		connsys_osc_no_ack = true;
+		if (attempt == 2) {
+			coclock = 0;
+		}
+		say("connsys: the next power-on: co-clock %u, the XO ack not waited for\n", coclock);
 		connsys_btif_init();
 		if (!connsys_power_on(spm)) {
 			say("connsys: stopping: the power-on did not end as it should\n");
