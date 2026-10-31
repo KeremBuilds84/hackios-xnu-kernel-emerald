@@ -29,6 +29,7 @@ if ! skip kernel; then
 	# would otherwise never reach the build (and a kernel with nothing to rebuild looked like a failed one).
 	# cp -a keeps the times, so only the files git changed are newer than their objects.
 	cp -a xnu/files/. xnu-src/xnu-8796.121.2/
+	cp -p wifi/lx/src/lx_wpa.c wifi/lx/src/lx_wpa.h xnu-src/xnu-8796.121.2/bsd/dev/     # the WPA2 arithmetic hakios.connsys.c includes
 	touch out/.kernel-start
 	# the export check fails after the kernel is linked, on purpose (xnu/README.md): judge by the file
 	./xnu-build.sh -j"$(nproc)" -k > out/kernel-build.log 2>&1 || true

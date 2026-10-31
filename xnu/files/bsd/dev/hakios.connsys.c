@@ -54,7 +54,12 @@
 #include <sys/hakios.net.h>
 #include <sys/hakios.sta.h>
 #include <sys/systm.h>
+#include <sys/random.h>
+#include <kern/locks.h>
 #include <vm/memory_types.h>
+#define lx_wpa_pmk connsys_wpa_pmk
+#define lx_wpa_message connsys_wpa_message
+#include "lx_wpa.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -1342,6 +1347,7 @@ static bool wf_scan_loud;                       /* each network said as it is fi
  * EVENT_ID_SCAN_DONE instead (an event on the frames' ring: gen4m reads both kinds from either ring)
  */
 static bool wf_scan_done_on_ring0;
+static bool wf_rx_other(const uint8_t *frame, uint32_t length, unsigned at);
 
 static bool
 wf_scan_frame(const uint8_t *frame, uint32_t length)
@@ -1392,6 +1398,10 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 	}
 	if (frame[6] & (1u << 6)) {                             /* RX_STATUS_HEADER_OFFSET: 2 bytes of padding */
 		at += 2;
+	}
+	/* what is not a beacon: the join's frames, the handshake, the data (wf_rx_other, with the join below) */
+	if (at + 14 <= length && wf_rx_other(frame, length, at)) {
+		return false;
 	}
 	if (header_length < 24) {
 		header_length = 24;
@@ -1704,9 +1714,11 @@ wf_sta_scan(const struct hakios_sta_scan *what)
 		wf_network_count = 0;
 		return 0;
 	}
+	lck_mtx_lock(&wf_lock);
 	wf_scanning = true;
 	error = wf_scan_run(channels, count, 120);
 	wf_scanning = false;
+	lck_mtx_unlock(&wf_lock);
 	if (wf_scans_said < 20) {
 		wf_scans_said++;
 		absolutetime_to_nanoseconds(mach_absolute_time() - started, &nanoseconds);
@@ -1743,16 +1755,800 @@ wf_sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void
 	}
 }
 
-static int
-wf_sta_join(__unused const struct hakios_sta_join *what)
+/*
+ * The join (iOS asks for a network: wf_sta_join), as gen4m's AIS and SAA FSMs do it, in one go on the station's thread:
+ *
+ *   - the access point's station record (CMD_ID_UPDATE_STA_RECORD 0x13, cnmStaSendUpdateCmd): record 0, a legacy AP
+ *     (0x41), its address, BSS 0, 802.11b/g only (no HT yet: fewer things to get wrong), the rates its beacon has, WTBL
+ *     entry 5 (secPrivacySeekForEntry: 0-3 BIP, 4 the BSS's broadcast entry), state 1
+ *   - its channel (CMD_ID_CH_PRIVILEGE 0x1c, CH_REQ_TYPE_JOIN, 4 s), until EVENT_ID_CH_PRIVILEGE (0x10) grants it
+ *   - authentication (open system) and association: management frames on TX ring 15 as gen4m's nicTxCmd sends them --
+ *     the 32-byte long TXD (port MCU, queue MCU_Q1, 802.11 normal header format, packet format "command", the WTBL
+ *     entry, type and subtype) and the frame after it in one buffer; the answers come back as frames (wf_rx_other)
+ *   - state 2, then state 3 with the association id, the BSS connected (CMD_ID_SET_BSS_INFO 0x12, nicUpdateBss), the
+ *     channel given back
+ *   - WPA2: the four-way handshake (lx_wpa.c, as on the ath11k side) -- EAPOL frames go out as gen4m's security frames
+ *     (the long TXD, port MCU, an Ethernet II frame) -- then the keys (CMD_ID_ADD_REMOVE_KEY 0x07: the pairwise one in
+ *     entry 5, the group's in entry 4), and en0's link up
+ * What it says of each step goes to the log; the name, the addresses and the keys do not.
+ */
+#define CMD_ID_ADD_REMOVE_KEY           0x07
+#define CMD_ID_SET_BSS_INFO             0x12
+#define CMD_ID_UPDATE_STA_RECORD        0x13
+#define CMD_ID_REMOVE_STA_RECORD        0x14
+#define CMD_ID_CH_PRIVILEGE             0x1c
+#define EVENT_ID_CH_PRIVILEGE           0x10
+#define WF_AP_WLAN                      5
+#define WF_BMC_WLAN                     4
+
+struct wf_sta_record {                  /* struct CMD_UPDATE_STA_RECORD (802.11ax built in, as on the phone) */
+	uint8_t sta_index, sta_type, address[6];
+	uint16_t aid, listen_interval;
+	uint8_t bss, phy_types;
+	uint16_t rates, basic_rates;
+	uint8_t qos, uapsd, state, mcs_set, mcs32, version, rx_mcs[10];
+	uint16_t rx_highest;
+	uint32_t tx_rate_info;
+	uint16_t ht_cap, ht_ext_cap;
+	uint32_t txbf_cap;
+	uint8_t ampdu_param, asel, rcpi, need_response, uapsd_ac, uapsd_sp, wlan, bmc_wlan;
+	uint32_t vht_cap;
+	uint16_t vht_rx_map, vht_rx_highest, vht_tx_map, vht_tx_highest;
+	uint8_t rts_policy, vht_op_mode, traffic_type, tx_gf, tx_sgi, tx_stbc;
+	uint16_t fixed_rate_code;
+	uint8_t tx_ampdu, rx_ampdu;
+	uint32_t fixed_phy_rate;
+	uint16_t max_link_speed, min_link_speed;
+	uint32_t flags;
+	uint8_t ba_size[4];
+	uint16_t pfmu;
+	uint8_t txbf[29];
+	uint8_t padding1[3];
+	uint8_t tx_amsdu_in_ampdu, rx_amsdu_in_ampdu, padding2[2];
+	uint32_t tx_max_amsdu_in_ampdu;
+	uint8_t he_mac[6], he_phy[11], padding3[2];
+	uint16_t he_maps[6], he_6g;
+	uint8_t padding4[2], padding5[28];
+};
+
+struct wf_bss_info {                    /* struct CMD_SET_BSS_INFO with CMD_SET_BSS_RLM_PARAM */
+	uint8_t bss, connection_state, op_mode, ssid_length, ssid[32], bssid[6], qbss, version;
+	uint16_t operational_rates, basic_rates;
+	uint8_t ap_sta_record, padding0;
+	uint16_t fixed_rate_code;
+	uint8_t non_ht_phy, auth_mode, encryption, phy_types, wapi, ap_mode, bmc_wlan, hidden, disconnect_threshold, iot;
+	uint8_t padding1[2];
+	uint32_t private_data;
+	struct {
+		uint8_t bss, band, channel, sco, erp_protect, ht_protect, gf, rifs;
+		uint16_t ht_op3, ht_op2;
+		uint8_t ht_op1, short_preamble, short_slot, vht_width, vht_s1, vht_s2;
+		uint16_t vht_basic;
+		uint8_t tx_nss, rx_nss;
+	} rlm;
+	uint8_t dbdc_band, wmm_set, dbdc_action, nss, padding2[2], he_op[3], bss_color;
+	uint16_t he_basic_mcs;
+	uint8_t max_bssid_indicator, mbssid_index, padding[12];
+};
+
+struct wf_key {                         /* struct CMD_802_11_KEY */
+	uint8_t add, tx_key, pairwise, authenticator, peer[6], bss, algorithm, index, length, wlan, mgmt_protection;
+	uint8_t material[32], rsc[16];
+};
+_Static_assert(sizeof(struct wf_key) == 64, "CMD_802_11_KEY is 64 bytes");
+_Static_assert(__builtin_offsetof(struct wf_bss_info, rlm) == 68, "rBssRlmParam at 68");
+_Static_assert(__builtin_offsetof(struct wf_bss_info, dbdc_band) == 90, "ucDBDCBand at 90");
+_Static_assert(__builtin_offsetof(struct wf_sta_record, ba_size) == 96, "rBaSize at 96");
+
+static void wf_add_key(bool pairwise);
+
+static LCK_GRP_DECLARE(wf_lock_group, "hakios-connsys");
+static LCK_MTX_DECLARE(wf_lock, &wf_lock_group);
+
+static struct wf_heard wf_target;               /* the network joined or being joined */
+static uint8_t wf_rsn[22];                      /* our RSN element, as the association request had it */
+static struct lx_wpa wf_wpa;
+static volatile int wf_handshake;               /* what lx_wpa_message() last said */
+static volatile bool wf_joined, wf_keys, wf_lost;
+static uint16_t wf_rates, wf_basic, wf_aid;
+static uint8_t wf_phy_types, wf_ch_token;
+static volatile bool wf_ch_granted;
+static int wf_last_error;
+static unsigned wf_rx_said, wf_tx_said, wf_data_in, wf_data_out;
+
+/* the answer the join waits for: an authentication or association response, or a deauthentication */
+static uint8_t wf_mailbox[512];
+static volatile uint32_t wf_mailbox_length;
+static volatile uint8_t wf_mailbox_subtype;
+
+/* one buffer on TX ring 15: the 32-byte TXD, then the payload */
+static bool
+wf_ring_send(const uint8_t *txd, const uint8_t *payload, uint32_t length)
 {
-	say("connsys: iOS asks to join a network: not yet (the join is the next part)\n");
-	return EOPNOTSUPP;
+	uint32_t slot = wf_cmd_cpu, total = 32 + length;
+	uint8_t *packet = (uint8_t *)(wf_dma + WF_CMD_BUF + slot * 0x1000);
+	volatile uint32_t *ring = (volatile uint32_t *)(wf_dma + WF_CMD_TXD + slot * 16);
+
+	if (total + 4 > 0x1000) {
+		return false;
+	}
+	memcpy(packet, txd, 32);
+	memcpy(packet + 32, payload, length);
+	while (total & 3) {
+		packet[total++] = 0;
+	}
+	ring[0] = (uint32_t)(WF_DMA_PHYS + WF_CMD_BUF + slot * 0x1000);
+	ring[2] = 0;
+	ring[3] = 0;
+	ring[1] = (total & 0x3fff) << 16 | (1u << 30);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wf_cmd_cpu = (wf_cmd_cpu + 1) % WF_CMD_SLOTS;
+	wf_wr(WF_TX_RING(WF_CMD_RING, 8), wf_cmd_cpu);
+	for (unsigned i = 0; i < 20000; i++) {
+		if (wf_rd(WF_TX_RING(WF_CMD_RING, 0xc)) == wf_cmd_cpu) {
+			return true;
+		}
+		delay(5);
+	}
+	return false;
+}
+
+/* a management frame (nic_txd_v1_compose for TX_PACKET_MGMT on TC4) */
+static bool
+wf_tx_management(const uint8_t *frame, uint32_t length)
+{
+	uint8_t txd[32] = { 0 };
+	uint16_t count = (uint16_t)(32 + length), limit = 30u << 11;
+
+	memcpy(txd, &count, 2);
+	txd[2] = (4 + 24) / 2;                                  /* ether-type offset, in half-words */
+	txd[3] = 0x80 | 1u << 2;                                /* port MCU, queue MCU_Q1 */
+	txd[4] = WF_AP_WLAN;
+	txd[5] = 0x80 | 2u << 5 | 24 / 2;                       /* long format, 802.11 normal, the header in half-words */
+	txd[7] = 2;                                             /* TXD_PKT_FORMAT_COMMAND, own MAC 0 */
+	txd[8] = (uint8_t)(((frame[0] >> 2) & 3) << 4 | (frame[0] >> 4));      /* type, subtype */
+	txd[10] = 2000 / 32;                                    /* NIC_TX_MGMT_REMAINING_TX_TIME */
+	memcpy(txd + 12, &limit, 2);                            /* NIC_TX_MGMT_DEFAULT_RETRY_COUNT_LIMIT */
+	return wf_ring_send(txd, frame, length);
+}
+
+/* an Ethernet frame (nic_txd_v1_compose_security_frame): the handshake's, and the data once joined */
+static bool
+wf_tx_ethernet(const uint8_t *frame, uint32_t length, bool protect)
+{
+	uint8_t txd[32] = { 0 };
+	uint16_t count = (uint16_t)(32 + length), limit = (uint16_t)(30u << 11 | (protect ? 2u : 0u));
+
+	memcpy(txd, &count, 2);
+	txd[2] = (12 + 4) / 2;
+	txd[3] = 0x80 | 1u << 2;
+	txd[4] = WF_AP_WLAN;
+	txd[5] = 0x80 | 0u << 5 | 1u << 4;                      /* long format, not 802.11, Ethernet II */
+	txd[10] = 2000 / 32;
+	memcpy(txd + 12, &limit, 2);
+	return wf_ring_send(txd, frame, length);
+}
+
+static void
+wf_on_event(const uint8_t *event, uint32_t length)
+{
+	if (length > 32 + 3 && event[24] == EVENT_ID_CH_PRIVILEGE) {
+		say("connsys: join: EVENT_ID_CH_PRIVILEGE: token %u (asked %u), status %u (0: granted), channel %u\n",
+		    event[33], wf_ch_token, event[34], event[35]);
+		if (event[33] == wf_ch_token && event[34] == 0) {
+			wf_ch_granted = true;
+		}
+		return;
+	}
+	if (wf_rx_said < 40 && length > 25) {
+		wf_rx_said++;
+		say("connsys: an event: id %#x, sequence %u, %u bytes\n", event[24], event[25], length);
+	}
+}
+
+/* both rings emptied once: frames to wf_scan_frame (and so wf_rx_other), events to wf_on_event */
+static void
+wf_pump(void)
+{
+	uint32_t length = 0;
+
+	wf_scan_frames();
+	while (wf_event(wf_event_buffer, sizeof(wf_event_buffer), &length, 0)) {
+		unsigned half = length >= 4 ? (unsigned)(wf_event_buffer[2] | wf_event_buffer[3] << 8) : 0;
+		unsigned packet = (half >> 13) & 7;
+
+		if (length > sizeof(wf_event_buffer)) {
+			length = sizeof(wf_event_buffer);
+		}
+		if (packet == 2 || (packet == 7 && (half & 0xe00f) == 0xe001)) {
+			(void)wf_scan_frame(wf_event_buffer, length);
+		} else {
+			wf_on_event(wf_event_buffer, length);
+		}
+	}
+}
+
+/* an Ethernet frame received: the handshake's answered here, the rest to en0 once joined */
+static void
+wf_rx_ethernet(const uint8_t *frame, uint32_t length)
+{
+	static uint8_t reply[14 + LX_WPA_REPLY_MOST];
+	unsigned reply_length = 0;
+	const char *why = "";
+	int said;
+
+	if (length < 14) {
+		return;
+	}
+	if (frame[12] == 0x88 && frame[13] == 0x8e) {
+		if (memcmp(frame + 6, wf_target.bssid, 6) != 0) {
+			return;
+		}
+		said = lx_wpa_message(&wf_wpa, frame + 14, length - 14, reply + 14, &reply_length, &why);
+		if (reply_length != 0) {
+			memcpy(reply, wf_target.bssid, 6);
+			memcpy(reply + 6, wf_address, 6);
+			reply[12] = 0x88;
+			reply[13] = 0x8e;
+			if (!wf_tx_ethernet(reply, 14 + reply_length, wf_keys)) {
+				say("connsys: join: the handshake's answer was not taken by the DMA\n");
+			}
+		}
+		say("connsys: join: the handshake: a message of %u bytes: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
+		    "the first; answered (message 2)" : said == LX_WPA_KEYS ? "the third, SIGNED WITH OUR KEY TOO; answered "
+		    "(message 4)" : said == LX_WPA_GROUP ? "a new group key; answered" : said == LX_WPA_BAD ? "NOT GOOD: " :
+		    "not one to answer", why);
+		if (said != LX_WPA_NOTHING) {
+			wf_handshake = said;
+		}
+		if (said == LX_WPA_GROUP && wf_joined) {
+			wf_add_key(false);
+		}
+		return;
+	}
+	if (wf_joined) {
+		wf_data_in++;
+		hakios_net_input(frame, length);
+	}
+}
+
+/*
+ * A frame of the RX rings that is not a beacon: true if it was one of those and has been dealt with. `at` is where
+ * the frame proper begins, past the RX descriptor's groups. With RX_STATUS_HEADER_TRAN (byte 6 bit 7) the hardware
+ * has made it Ethernet already; else an 802.11 header of the length byte 6 says.
+ */
+static bool
+wf_rx_other(const uint8_t *frame, uint32_t length, unsigned at)
+{
+	static uint8_t ethernet[2048];
+	const uint8_t *h = frame + at, *p;
+	unsigned header_length = frame[6] & 0x3f, n = length - at;
+
+	if (frame[6] & 0x80) {                                  /* translated: DA, SA, type, payload */
+		if (wf_rx_said < 40) {
+			wf_rx_said++;
+			say("connsys: a translated frame of %u bytes, type %02x%02x\n", n, h[12], h[13]);
+		}
+		wf_rx_ethernet(h, n);
+		return true;
+	}
+	if (n < 24) {
+		return false;
+	}
+	if ((h[0] & 0x0c) == 0x00) {                            /* management */
+		uint8_t subtype = h[0] >> 4;
+
+		if (subtype == 8 || subtype == 5) {             /* beacon, probe response: the scan's */
+			return false;
+		}
+		if (memcmp(h + 4, wf_address, 6) != 0) {
+			return true;
+		}
+		if (wf_joined && (subtype == 12 || subtype == 10) && memcmp(h + 16, wf_target.bssid, 6) == 0) {
+			say("connsys: THE ACCESS POINT SENT US AWAY (%s, reason %u)\n", subtype == 12 ? "deauthentication" :
+			    "disassociation", n >= 26 ? h[24] | h[25] << 8 : 0);
+			wf_lost = true;
+		}
+		if (n <= sizeof(wf_mailbox)) {
+			memcpy(wf_mailbox, h, n);
+			wf_mailbox_subtype = subtype;
+			wf_mailbox_length = n;
+		}
+		return true;
+	}
+	if ((h[0] & 0x0c) != 0x08) {
+		return true;
+	}
+	/* data, from the DS: DA address 1, SA address 3; the LLC/SNAP header turned into an Ethernet type */
+	if (header_length < 24) {
+		header_length = (h[0] & 0x80) ? 26 : 24;
+	}
+	if (wf_rx_said < 40) {
+		wf_rx_said++;
+		say("connsys: a data frame of %u bytes, flags %#x, header %u, then %02x %02x %02x %02x %02x %02x %02x %02x\n", n,
+		    h[1], header_length, n > header_length + 8 ? h[header_length] : 0, n > header_length + 8 ?
+		    h[header_length + 1] : 0, n > header_length + 8 ? h[header_length + 2] : 0, n > header_length + 8 ?
+		    h[header_length + 3] : 0, n > header_length + 8 ? h[header_length + 4] : 0, n > header_length + 8 ?
+		    h[header_length + 5] : 0, n > header_length + 8 ? h[header_length + 6] : 0, n > header_length + 8 ?
+		    h[header_length + 7] : 0);
+	}
+	p = h + header_length;
+	if (n >= header_length + 16 && !(p[0] == 0xaa && p[1] == 0xaa && p[2] == 0x03) && (h[1] & 0x40)) {
+		p += 8;                                         /* the CCMP header left in */
+	}
+	if (p + 8 > h + n || !(p[0] == 0xaa && p[1] == 0xaa && p[2] == 0x03) || (unsigned)(h + n - p) - 8 + 14 >
+	    sizeof(ethernet)) {
+		return true;
+	}
+	memcpy(ethernet, h + 4, 6);
+	memcpy(ethernet + 6, h + 16, 6);
+	memcpy(ethernet + 12, p + 6, (size_t)(h + n - p) - 6);
+	wf_rx_ethernet(ethernet, (uint32_t)(h + n - p) - 8 + 14);
+	return true;
+}
+
+static bool
+wf_set(uint8_t id, const void *payload, uint32_t length, const char *what)
+{
+	uint8_t sequence = 0;
+
+	if (!wf_command(id, true, payload, length, &sequence)) {
+		say("connsys: join: %s was not taken by the DMA\n", what);
+		return false;
+	}
+	for (unsigned i = 0; i < 10; i++) {                     /* what comes of it (said if it is an event) */
+		wf_pump();
+		delay(5000);
+	}
+	return true;
+}
+
+static uint16_t
+wf_rate_bit(uint8_t rate)
+{
+	switch (rate & 0x7f) {
+	case 2: return 1u << 0;
+	case 4: return 1u << 1;
+	case 11: return 1u << 2;
+	case 22: return 1u << 3;
+	case 12: return 1u << 6;
+	case 18: return 1u << 7;
+	case 24: return 1u << 8;
+	case 36: return 1u << 9;
+	case 48: return 1u << 10;
+	case 72: return 1u << 11;
+	case 96: return 1u << 12;
+	case 108: return 1u << 13;
+	default: return 0;
+	}
+}
+
+static const uint8_t *
+wf_element(const uint8_t *elements, unsigned length, uint8_t id)
+{
+	for (const uint8_t *e = elements; e + 2 <= elements + length && e + 2 + e[1] <= elements + length; e += 2 + e[1]) {
+		if (e[0] == id) {
+			return e;
+		}
+	}
+	return NULL;
+}
+
+static bool
+wf_sta_record_send(uint8_t state)
+{
+	static struct wf_sta_record r;
+
+	bzero(&r, sizeof(r));
+	r.sta_type = 0x41;                                      /* STA_TYPE_LEGACY_AP */
+	memcpy(r.address, wf_target.bssid, 6);
+	r.aid = wf_aid;
+	r.listen_interval = 10;
+	r.phy_types = wf_phy_types;
+	r.rates = wf_rates;
+	r.basic_rates = wf_basic;
+	r.state = state;
+	r.rcpi = (uint8_t)((wf_target.rssi + 110) * 2);
+	r.wlan = WF_AP_WLAN;
+	r.bmc_wlan = 0xff;
+	r.fixed_rate_code = (wf_basic & 0xf) ? 0x00 : 0x4b;     /* RATE_CCK_1M_LONG, RATE_OFDM_6M */
+	r.pfmu = 0xffff;
+	r.version = 1;                                          /* CMD_UPDATE_STAREC_VER1 */
+	say("connsys: join: CMD_ID_UPDATE_STA_RECORD: state %u, entry %u, rates %#x (basic %#x), PHY %#x, association %u\n",
+	    state + 1, WF_AP_WLAN, wf_rates, wf_basic, wf_phy_types, wf_aid);
+	return wf_set(CMD_ID_UPDATE_STA_RECORD, &r, sizeof(r), "the station record");
+}
+
+static bool
+wf_bss_info_send(bool connected)
+{
+	static struct wf_bss_info b;
+	bool protected = wf_rsn[0] != 0;
+
+	bzero(&b, sizeof(b));
+	b.connection_state = connected ? 0 : 1;                 /* MEDIA_STATE_CONNECTED / DISCONNECTED */
+	b.ssid_length = wf_target.ssid_length;
+	memcpy(b.ssid, wf_target.ssid, wf_target.ssid_length);
+	memcpy(b.bssid, wf_target.bssid, 6);
+	b.operational_rates = wf_rates;
+	b.basic_rates = wf_basic;
+	b.fixed_rate_code = (wf_basic & 0xf) ? 0x00 : 0x4b;
+	b.non_ht_phy = (wf_phy_types & 2) ? 1 : 0;              /* PHY_TYPE_ERP_INDEX / HR_DSSS */
+	b.auth_mode = protected ? 7 : 0;                        /* AUTH_MODE_WPA2_PSK / OPEN */
+	b.encryption = protected ? 6 : 1;                       /* ENUM_ENCRYPTION3_ENABLED / DISABLED */
+	b.phy_types = wf_phy_types;
+	b.bmc_wlan = WF_BMC_WLAN;
+	b.rlm.band = 1;
+	b.rlm.channel = wf_target.channel;
+	b.rlm.short_preamble = (wf_target.capability & 0x20) != 0;
+	b.rlm.short_slot = (wf_target.capability & 0x400) != 0;
+	b.rlm.vht_basic = wf_basic;
+	b.rlm.tx_nss = 1;
+	b.rlm.rx_nss = 1;
+	b.nss = 1;
+	say("connsys: join: CMD_ID_SET_BSS_INFO: %s, channel %u, %s\n", connected ? "connected" : "disconnected",
+	    wf_target.channel, protected ? "WPA2-PSK CCMP" : "open");
+	return wf_set(CMD_ID_SET_BSS_INFO, &b, sizeof(b), "the BSS information");
+}
+
+static bool
+wf_channel(bool request)
+{
+	uint8_t c[24] = { 0 };
+	uint32_t interval = 4000;
+
+	c[0] = 0;
+	c[1] = request ? ++wf_ch_token : wf_ch_token;
+	c[2] = request ? 0 : 1;                                 /* CMD_CH_ACTION_REQ / ABORT */
+	c[3] = wf_target.channel;
+	c[5] = 1;                                               /* BAND_2G4 */
+	c[9] = 0;                                               /* CH_REQ_TYPE_JOIN */
+	memcpy(c + 12, &interval, 4);
+	wf_ch_granted = false;
+	say("connsys: join: CMD_ID_CH_PRIVILEGE: %s channel %u\n", request ? "asked for" : "given back", wf_target.channel);
+	if (!wf_set(CMD_ID_CH_PRIVILEGE, c, sizeof(c), "the channel request")) {
+		return false;
+	}
+	for (unsigned waited = 0; request && !wf_ch_granted && waited < 2000; waited += 5) {
+		wf_pump();
+		delay(5000);
+	}
+	if (request && !wf_ch_granted) {
+		say("connsys: join: THE CHANNEL WAS NOT GRANTED in 2 s (going on all the same)\n");
+	}
+	return true;
+}
+
+static void
+wf_add_key(bool pairwise)
+{
+	static struct wf_key k;
+
+	bzero(&k, sizeof(k));
+	k.add = 1;
+	k.tx_key = pairwise ? 1 : 0;
+	k.pairwise = pairwise ? 1 : 0;
+	memcpy(k.peer, wf_target.bssid, 6);
+	k.algorithm = 4;                                        /* CIPHER_SUITE_CCMP */
+	k.index = pairwise ? 0 : (uint8_t)wf_wpa.group_index;
+	k.length = 16;
+	k.wlan = pairwise ? WF_AP_WLAN : WF_BMC_WLAN;
+	memcpy(k.material, pairwise ? wf_wpa.pairwise : wf_wpa.group, 16);
+	if (!pairwise) {
+		memcpy(k.rsc, wf_wpa.group_counter, 8);
+	}
+	say("connsys: join: CMD_ID_ADD_REMOVE_KEY: the %s key (CCMP, index %u, entry %u)\n", pairwise ? "pairwise" : "group",
+	    k.index, k.wlan);
+	(void)wf_set(CMD_ID_ADD_REMOVE_KEY, &k, sizeof(k), "the key");
+	explicit_bzero(k.material, sizeof(k.material));
+}
+
+/* the management frame of `subtype` from the access point: true and its length, or false after `ms` */
+static bool
+wf_wait_frame(uint8_t subtype, unsigned ms, uint32_t *length)
+{
+	for (unsigned waited = 0; waited < ms; waited += 5) {
+		wf_pump();
+		if (wf_mailbox_length != 0 && memcmp(wf_mailbox + 16, wf_target.bssid, 6) == 0) {
+			if (wf_mailbox_subtype == subtype || wf_mailbox_subtype == 12 || wf_mailbox_subtype == 10) {
+				*length = wf_mailbox_length;
+				wf_mailbox_length = 0;
+				return wf_mailbox_subtype == subtype;
+			}
+			wf_mailbox_length = 0;
+		}
+		delay(5000);
+	}
+	return false;
+}
+
+/* what stands in the way of joining it, or NULL (CCMP, a passphrase's key, no MFP required; or open) */
+static const char *
+wf_protection(const struct wf_heard *n, bool *protected)
+{
+	const uint8_t *rsn = wf_element(n->elements, n->elements_length, 48), *at, *end;
+	bool ccmp = false, psk = false;
+	unsigned count;
+
+	*protected = rsn != NULL;
+	if (rsn == NULL) {
+		return (n->capability & 0x10) ? "it is protected by something older than WPA2" : NULL;
+	}
+	at = rsn + 2;
+	end = at + rsn[1];
+	if (end - at < 8 || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
+		return "its RSN element is not one this reads";
+	}
+	if (at[5] != 4) {
+		return "its group cipher is not CCMP (TKIP)";
+	}
+	count = at[6] | at[7] << 8;
+	at += 8;
+	for (; count != 0 && end - at >= 4; count--, at += 4) {
+		ccmp |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 4;
+	}
+	if (end - at < 2) {
+		return "no key management named";
+	}
+	count = at[0] | at[1] << 8;
+	at += 2;
+	for (; count != 0 && end - at >= 4; count--, at += 4) {
+		psk |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+	}
+	if (!ccmp) {
+		return "it does not offer CCMP";
+	}
+	if (!psk) {
+		return "it does not take WPA2's passphrase key (WPA3 only, or enterprise)";
+	}
+	if (end - at >= 2 && (at[0] & 0x40)) {
+		return "it requires protected management frames";
+	}
+	return NULL;
+}
+
+static int
+wf_join_locked(const struct hakios_sta_join *what)
+{
+	static const uint8_t all[13] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+	static uint8_t frame[512];
+	static const uint8_t zero[6] = { 0 };
+	const struct wf_heard *best = NULL;
+	const uint8_t *e;
+	const char *obstacle;
+	bool protected = false;
+	uint32_t length = 0;
+	uint8_t *at;
+	unsigned status;
+	uint64_t began = mach_absolute_time(), ns;
+
+	for (unsigned tries = 0; tries < 3 && best == NULL; tries++) {
+		for (unsigned i = 0; i < wf_network_count; i++) {
+			const struct wf_heard *n = &wf_networks[i];
+
+			if (n->ssid_length == what->ssid_length && memcmp(n->ssid, what->ssid, n->ssid_length) == 0 &&
+			    (memcmp(what->bssid, zero, 6) == 0 || memcmp(what->bssid, n->bssid, 6) == 0) &&
+			    (best == NULL || n->rssi > best->rssi)) {
+				best = n;
+			}
+		}
+		if (best == NULL) {
+			say("connsys: join: the network (a name of %u bytes) is not among the %u heard: a scan\n",
+			    what->ssid_length, wf_network_count);
+			(void)wf_scan_run(all, sizeof(all), 120);
+		}
+	}
+	if (best == NULL) {
+		say("connsys: join: THE NETWORK WAS NOT HEARD in three scans\n");
+		return ENOENT;
+	}
+	wf_target = *best;
+	obstacle = wf_protection(&wf_target, &protected);
+	say("connsys: join: the network: channel %u, %d dBm, capability %#x, beacons every %u; %s%s\n", wf_target.channel,
+	    wf_target.rssi, wf_target.capability, wf_target.interval, obstacle == NULL ? (protected ? "WPA2-PSK CCMP: it can "
+	    "be joined" : "open: it can be joined") : "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
+	if (obstacle != NULL) {
+		return ENOTSUP;
+	}
+	if (protected && what->passphrase_length == 0 && what->security != HAKIOS_STA_WPA2_PSK) {
+		say("connsys: join: a protected network and no key given\n");
+		return EAUTH;
+	}
+
+	/* the rates (its elements 1 and 50) */
+	wf_rates = wf_basic = 0;
+	for (uint8_t id = 1; id != 0; id = id == 1 ? 50 : 0) {
+		if ((e = wf_element(wf_target.elements, wf_target.elements_length, id)) != NULL) {
+			for (unsigned i = 0; i < e[1]; i++) {
+				wf_rates |= wf_rate_bit(e[2 + i]);
+				if (e[2 + i] & 0x80) {
+					wf_basic |= wf_rate_bit(e[2 + i]);
+				}
+			}
+		}
+	}
+	if (wf_rates == 0) {
+		wf_rates = 0x3fcf;
+	}
+	wf_phy_types = (wf_rates & 0x3fc0) ? 0x03 : 0x01;       /* PHY_TYPE_SET_802_11BG / B */
+	wf_aid = 0;
+
+	/* the key: the passphrase's (8192 rounds of HMAC-SHA1) */
+	bzero(&wf_wpa, sizeof(wf_wpa));
+	bzero(wf_rsn, sizeof(wf_rsn));
+	if (protected) {
+		if (what->passphrase_length != 0) {
+			lx_wpa_pmk(what->passphrase, what->passphrase_length, wf_target.ssid, wf_target.ssid_length, wf_wpa.pmk);
+		} else {
+			memcpy(wf_wpa.pmk, what->pmk, 32);
+		}
+		memcpy(wf_wpa.own, wf_address, 6);
+		memcpy(wf_wpa.peer, wf_target.bssid, 6);
+		read_random(wf_wpa.own_nonce, sizeof(wf_wpa.own_nonce));
+		wf_rsn[0] = 48;
+		wf_rsn[1] = 20;
+		memcpy(wf_rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
+		wf_wpa.rsn = wf_rsn;
+		wf_wpa.rsn_length = 22;
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		say("connsys: join: the key of the name and the passphrase: %llu ms\n", ns / 1000000);
+	}
+	wf_handshake = LX_WPA_NOTHING;
+	wf_keys = false;
+
+	if (!wf_sta_record_send(0) || !wf_channel(true)) {
+		return EIO;
+	}
+
+	/* authentication: open system, sequence 1 */
+	for (unsigned tries = 0; ; tries++) {
+		bzero(frame, 30);
+		frame[0] = 0xb0;
+		memcpy(frame + 4, wf_target.bssid, 6);
+		memcpy(frame + 10, wf_address, 6);
+		memcpy(frame + 16, wf_target.bssid, 6);
+		frame[26] = 1;                                  /* transaction 1; algorithm 0, status 0 */
+		say("connsys: join: AUTHENTICATION (open system), try %u\n", tries + 1);
+		if (!wf_tx_management(frame, 30)) {
+			say("connsys: join: the authentication frame was not taken by the DMA\n");
+			return EIO;
+		}
+		if (wf_wait_frame(11, 500, &length)) {
+			break;
+		}
+		if (tries == 2) {
+			say("connsys: join: NO AUTHENTICATION ANSWER after 3 tries (TX ring 15 CPU %u DMA %u)\n",
+			    wf_rd(WF_TX_RING(WF_CMD_RING, 8)), wf_rd(WF_TX_RING(WF_CMD_RING, 0xc)));
+			(void)wf_channel(false);
+			return ETIMEDOUT;
+		}
+	}
+	status = length >= 30 ? (unsigned)(wf_mailbox[28] | wf_mailbox[29] << 8) : 0xffff;
+	say("connsys: join: THE ACCESS POINT ANSWERS the authentication: status %u%s\n", status, status == 0 ? " (success)" :
+	    "");
+	if (status != 0) {
+		(void)wf_channel(false);
+		return EAUTH;
+	}
+	(void)wf_sta_record_send(1);
+
+	/* association */
+	for (unsigned tries = 0; ; tries++) {
+		uint16_t capability = (uint16_t)(0x0001 | (wf_target.capability & 0x0420) | (protected ? 0x0010 : 0));
+
+		bzero(frame, 28);
+		frame[0] = 0x00;
+		memcpy(frame + 4, wf_target.bssid, 6);
+		memcpy(frame + 10, wf_address, 6);
+		memcpy(frame + 16, wf_target.bssid, 6);
+		frame[24] = (uint8_t)capability;
+		frame[25] = (uint8_t)(capability >> 8);
+		frame[26] = 10;                                 /* listen interval */
+		at = frame + 28;
+		*at++ = 0;
+		*at++ = wf_target.ssid_length;
+		memcpy(at, wf_target.ssid, wf_target.ssid_length);
+		at += wf_target.ssid_length;
+		for (uint8_t id = 1; id != 0; id = id == 1 ? 50 : 0) {
+			if ((e = wf_element(wf_target.elements, wf_target.elements_length, id)) != NULL) {
+				memcpy(at, e, 2 + e[1]);
+				at += 2 + e[1];
+			}
+		}
+		if (protected) {
+			memcpy(at, wf_rsn, 22);
+			at += 22;
+		}
+		say("connsys: join: ASSOCIATION REQUEST (%u bytes), try %u\n", (unsigned)(at - frame), tries + 1);
+		if (!wf_tx_management(frame, (uint32_t)(at - frame))) {
+			return EIO;
+		}
+		if (wf_wait_frame(1, 500, &length)) {
+			break;
+		}
+		if (tries == 2) {
+			say("connsys: join: NO ASSOCIATION ANSWER after 3 tries\n");
+			(void)wf_channel(false);
+			return ETIMEDOUT;
+		}
+	}
+	status = length >= 30 ? (unsigned)(wf_mailbox[26] | wf_mailbox[27] << 8) : 0xffff;
+	wf_aid = length >= 30 ? (uint16_t)((wf_mailbox[28] | wf_mailbox[29] << 8) & 0x3fff) : 0;
+	say("connsys: join: THE ACCESS POINT ANSWERS the association: status %u%s, association id %u\n", status,
+	    status == 0 ? " (ASSOCIATED)" : "", wf_aid);
+	if (status != 0) {
+		(void)wf_channel(false);
+		return status == 1 ? ECONNREFUSED : EAUTH;
+	}
+	(void)wf_sta_record_send(2);
+	(void)wf_bss_info_send(true);
+	(void)wf_channel(false);
+
+	if (protected) {
+		for (unsigned waited = 0; waited < 6000 && wf_handshake != LX_WPA_KEYS && wf_handshake != LX_WPA_BAD &&
+		    !wf_lost; waited += 5) {
+			wf_pump();
+			delay(5000);
+		}
+		if (wf_handshake != LX_WPA_KEYS) {
+			say("connsys: join: THE HANDSHAKE DID NOT END: %s\n", wf_handshake == LX_WPA_BAD ? "a message was not good" :
+			    wf_handshake == LX_WPA_ANSWER ? "our message 2 was not answered (a wrong passphrase gives this)" :
+			    wf_lost ? "the access point sent us away" : "the access point did not begin it (no EAPOL frame came)");
+			(void)wf_bss_info_send(false);
+			return EAUTH;
+		}
+		delay(20000);                                   /* message 4 out before the keys are used */
+		wf_add_key(true);
+		wf_add_key(false);
+		wf_keys = true;
+	}
+	wf_lost = false;
+	wf_joined = true;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	say("connsys: join: JOINED (%llu ms): en0's link is up\n", ns / 1000000);
+	hakios_net_link_state(true);
+	return 0;
+}
+
+static int
+wf_sta_join(const struct hakios_sta_join *what)
+{
+	int error;
+
+	if (!wf_on) {
+		return ENETDOWN;
+	}
+	lck_mtx_lock(&wf_lock);
+	if (wf_joined) {
+		wf_joined = false;
+		hakios_net_link_state(false);
+	}
+	error = wf_join_locked(what);
+	wf_last_error = error;
+	lck_mtx_unlock(&wf_lock);
+	return error;
 }
 
 static int
 wf_sta_leave(void)
 {
+	uint8_t frame[26] = { 0 };
+
+	lck_mtx_lock(&wf_lock);
+	if (wf_joined) {
+		frame[0] = 0xc0;
+		memcpy(frame + 4, wf_target.bssid, 6);
+		memcpy(frame + 10, wf_address, 6);
+		memcpy(frame + 16, wf_target.bssid, 6);
+		frame[24] = 3;                                  /* leaving */
+		(void)wf_tx_management(frame, sizeof(frame));
+		wf_joined = false;
+		wf_keys = false;
+		hakios_net_link_state(false);
+		(void)wf_bss_info_send(false);
+		say("connsys: the network was left (asked by iOS): %u frames in, %u out\n", wf_data_in, wf_data_out);
+	}
+	lck_mtx_unlock(&wf_lock);
 	return 0;
 }
 
@@ -1760,7 +2556,20 @@ static void
 wf_sta_state(struct hakios_sta_state *state)
 {
 	bzero(state, sizeof(*state));
-	state->phase = !wf_on ? HAKIOS_STA_OFF : wf_scanning ? HAKIOS_STA_SCANNING : HAKIOS_STA_IDLE;
+	state->phase = !wf_on ? HAKIOS_STA_OFF : wf_joined ? HAKIOS_STA_JOINED : wf_scanning ? HAKIOS_STA_SCANNING :
+	    HAKIOS_STA_IDLE;
+	state->last_error = wf_last_error;
+	if (wf_joined) {
+		memcpy(state->bss.bssid, wf_target.bssid, 6);
+		memcpy(state->bss.ssid, wf_target.ssid, wf_target.ssid_length);
+		state->bss.ssid_length = wf_target.ssid_length;
+		state->bss.frequency = (uint16_t)(2407 + 5 * wf_target.channel);
+		state->bss.rssi = wf_target.rssi;
+		state->bss.beacon_interval = wf_target.interval;
+		state->bss.capability = wf_target.capability;
+		state->bss.elements_length = wf_target.elements_length;
+		memcpy(state->bss.elements, wf_target.elements, wf_target.elements_length);
+	}
 }
 
 static unsigned
@@ -1795,8 +2604,7 @@ connsys_wifi_station(void)
 	}
 	memcpy(wf_sta_ops.address, wf_address, 6);
 	hakios_sta_attach(&wf_sta_ops);
-	say("connsys: step 11: THE RADIO IS GIVEN TO iOS: wifid's scans come here now (Settings > Wi-Fi lists what they "
-	    "hear); joining is not there yet\n");
+	say("connsys: step 11: THE RADIO IS GIVEN TO iOS: scans and joins come here now\n");
 }
 
 /*
@@ -1804,15 +2612,50 @@ connsys_wifi_station(void)
  * link is down until a network is joined.
  */
 static bool
-wf_link_transmit(__unused mbuf_t packet, __unused size_t length)
+wf_link_transmit(mbuf_t packet, size_t length)
 {
-	return false;
+	static uint8_t frame[HAKIOS_NET_FRAME_MAX];
+	bool sent;
+
+	if (!wf_joined || length < 14 || length > sizeof(frame) || mbuf_copydata(packet, 0, length, frame) != 0) {
+		return false;
+	}
+	lck_mtx_lock(&wf_lock);
+	sent = wf_joined && wf_tx_ethernet(frame, (uint32_t)length, wf_keys);
+	lck_mtx_unlock(&wf_lock);
+	if (sent && wf_tx_said < 10) {
+		wf_tx_said++;
+		say("connsys: en0 sent a frame of %u bytes, type %02x%02x\n", (unsigned)length, frame[12], frame[13]);
+	}
+	wf_data_out += sent;
+	return sent;
+}
+
+/* the rings looked at for en0 (frames are handed on from wf_rx_ethernet); not while the join has them */
+static unsigned
+wf_link_poll(void)
+{
+	unsigned before = wf_data_in;
+
+	if (!wf_station_ready || !wf_joined || !lck_mtx_try_lock(&wf_lock)) {
+		return 0;
+	}
+	wf_pump();
+	lck_mtx_unlock(&wf_lock);
+	if (wf_lost && wf_joined) {
+		wf_joined = false;
+		wf_keys = false;
+		hakios_net_link_state(false);
+		hakios_sta_lost(ECONNRESET);
+	}
+	return wf_data_in - before;
 }
 
 static struct hakios_net_link wf_link = {
 	.name = "the phone's radio (MT6789 CONNSYS)",
 	.wireless = true,
 	.transmit = wf_link_transmit,
+	.poll = wf_link_poll,
 };
 
 static uint32_t wifi_steps;
@@ -2271,3 +3114,9 @@ hakios_connsys_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+/* the arithmetic of WPA2 (wifi/lx/src/lx_wpa.c, copied beside this file by devices/emerald/build.sh) */
+#ifndef _KERNEL
+#define _KERNEL 1
+#endif
+#include "lx_wpa.c"
