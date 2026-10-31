@@ -596,6 +596,7 @@ connsys_btif_listen(void)
  * then while every later one arrived -- a frame sent before it was awake.
  */
 static bool btif_woken;
+static unsigned btif_first_wake_ms = 100;      /* the wait after the first wake edge (longer each power-on) */
 
 static void
 connsys_btif_send(const uint8_t *bytes, unsigned length)
@@ -603,7 +604,7 @@ connsys_btif_send(const uint8_t *bytes, unsigned length)
 	btif_wr(BTIF_WAK, btif_rd(BTIF_WAK) & ~1u);
 	delay(150);
 	btif_wr(BTIF_WAK, btif_rd(BTIF_WAK) | 1u);
-	delay(btif_woken ? 1000 : 20000);
+	delay(btif_woken ? 1000 : btif_first_wake_ms * 1000);
 	btif_woken = true;
 	for (unsigned at = 0; at < length;) {
 		for (unsigned t = 0; t < 1000 && !(btif_rd(BTIF_LSR) & (1u << 6)); t++) {
@@ -744,6 +745,8 @@ static unsigned wmt_step = 5;
 static uint8_t wmt_last[40];
 static int wmt_last_length = -1;
 
+static bool wmt_first_done;                     /* the first command of this power-on was sent */
+
 static bool
 wmt_command(const char *what, const uint8_t *command, unsigned length, const uint8_t *expected, unsigned expected_length)
 {
@@ -762,9 +765,21 @@ wmt_command(const char *what, const uint8_t *command, unsigned length, const uin
 	 * else comes in the next 2 s (a late answer to an earlier copy) is read and left out, so that the next
 	 * command's answer is its own. In full mode one try: STP's own acks and resends are the firmware's business.
 	 */
-	unsigned tries = 0;
+	unsigned tries = 0, saved_wait = stp_wait_ms;
+	/*
+	 * Runs of 31 October 16:50 and 17:11: whenever the first command needed sending twice, the firmware answered
+	 * the second copy and then nothing more (step 6), three power-ons out of three -- it had taken the first copy
+	 * after all, and two of the same frame leave it stuck (PC 0x21f66). So the first command of a power-on is sent
+	 * once and waited for longer (5 s); if nothing comes, the power-on is done again with a longer wait after the
+	 * wake edge (connsys_thread).
+	 */
+	bool first = !wmt_first_done;
 
-	for (unsigned try = 0; try < (stp_full ? 1 : 5); try++) {
+	wmt_first_done = true;
+	if (first) {
+		stp_wait_ms = 5000;
+	}
+	for (unsigned try = 0; try < (stp_full || first ? 1 : 5); try++) {
 		tries++;
 		stp_send(command, length);
 		if ((got = stp_receive(answer, sizeof(answer), line, sizeof(line))) >= 0) {
@@ -772,6 +787,7 @@ wmt_command(const char *what, const uint8_t *command, unsigned length, const uin
 		}
 		strlcat(line, " .", sizeof(line));
 	}
+	stp_wait_ms = saved_wait;
 	if (got >= 0 && tries > 1) {
 		uint8_t late[40];
 		unsigned extra = 0;
@@ -2873,6 +2889,7 @@ connsys_wmt(uint32_t steps)
 	stp_seq = 0;
 	stp_wait_ms = 2000;
 	wmt_step = 5;
+	wmt_first_done = false;
 	connsys_btif_listen();
 	if (!wmt_command("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read))) {
 		connsys_dump_state("step 5 not answered");
@@ -2971,6 +2988,8 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		connsys_power_off();
 		delay(500000);
 		btif_woken = false;
+		btif_first_wake_ms = attempt == 1 ? 500 : 2000;
+		say("connsys: the next power-on waits %u ms after the first wake edge\n", btif_first_wake_ms);
 		connsys_btif_init();
 		if (!connsys_power_on(spm)) {
 			say("connsys: stopping: the power-on did not end as it should\n");
