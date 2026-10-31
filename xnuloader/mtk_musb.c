@@ -109,6 +109,11 @@
                                  P2C_RG_DMPULLDOWN | P2C_RG_DPPULLDOWN | P2C_RG_TERMSEL)
 #define P2C_RG_UART_EN          (1u << 16)
 #define P2C_FORCE_IDDIG         (1u << 9)
+#define P2C_FORCE_AVALID        (1u << 10)
+#define P2C_FORCE_BVALID        (1u << 11)
+#define P2C_FORCE_SESSEND       (1u << 12)
+#define P2C_FORCE_VBUSVALID     (1u << 13)
+#define P2C_RG_BVALID           (1u << 3)
 #define P2C_RG_VBUSVALID        (1u << 5)
 #define P2C_RG_SESSEND          (1u << 4)
 #define P2C_RG_AVALID           (1u << 2)
@@ -634,6 +639,18 @@ mu_start(const usb_device_descriptor_set *set)
 	mu_udelay(800);
 	/* u2_phy_instance_set_mode(PHY_MODE_USB_DEVICE): the ID pin forced high -- a peripheral */
 	phy_wl(U3P_U2PHYDTM1, phy_rl(U3P_U2PHYDTM1) | P2C_FORCE_IDDIG | P2C_RG_IDDIG);
+	/*
+	 * ... and the session forced valid, as MediaTek's own device-mode bring-up does it (usb20 phy recover: DTM1
+	 * |= 0x3e << 8, |= 0x2e: VBUSVALID, BVALID, AVALID forced on and SESSEND off). Run of 31 October 12:10: with
+	 * the values written but not their force bits the core was soft-connected (POWER 0x60) and stayed a B-device
+	 * with no session (DEVCTL 0x80: VBUS below session end, SESSION 0) -- the pull-up is not applied without one,
+	 * and the host saw nothing at all. Here VBUS reaches the charger, not the PHY's comparator.
+	 */
+	t = phy_rl(U3P_U2PHYDTM1);
+	t |= P2C_FORCE_VBUSVALID | P2C_FORCE_SESSEND | P2C_FORCE_BVALID | P2C_FORCE_AVALID | P2C_FORCE_IDDIG;
+	t |= P2C_RG_VBUSVALID | P2C_RG_BVALID | P2C_RG_AVALID | P2C_RG_IDDIG;
+	t &= ~P2C_RG_SESSEND;
+	phy_wl(U3P_U2PHYDTM1, t);
 	mu_udelay(1000);
 
 	/* the core: interrupts as statuses only (polled), endpoint 0, then the pull-up at high speed */
@@ -648,6 +665,8 @@ mu_start(const usb_device_descriptor_set *set)
 	mu_wb(M_FADDR, 0);
 	mu_wb(M_INDEX, 0);
 	mu_ww(M_CSR0, CSR0_FLUSHFIFO);
+	mu_wb(M_DEVCTL, mu_rb(M_DEVCTL) | 0x01);       /* a B-device's session (MUSB_DEVCTL_SESSION) */
+	mu_udelay(1000);
 	mu_wb(M_POWER, POWER_SOFTCONN | POWER_HSENAB);
 	mu_udelay(1000);
 	print("usb: soft-connected: POWER %x DEVCTL %x, PHY DTM0 %x DTM1 %x ACR6 %x\n", (uint64_t)mu_rb(M_POWER),
