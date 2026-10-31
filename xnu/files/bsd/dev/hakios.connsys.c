@@ -2970,6 +2970,21 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 			say("connsys: %s: the PMIC could not be read\n", supplies[i].name);
 		}
 	}
+	{
+		/*
+		 * The PMIC's clock buffers (DCXO, MT6366: XO_WCN is the 26 MHz CONNSYS runs on with co-clock 1), read only:
+		 * runs of 31 October 17:11-17:35 had CONNSYS stuck in its own start (PC 0x21f66, "cos_initialize_phase2"
+		 * in its core-dump area) in every power-on of some boots and in none of others -- the PMIC is not reset by
+		 * a reboot, so what the last system left there is a suspect. Said for a good boot and a bad one to compare.
+		 */
+		char line[300];
+		size_t used = (size_t)snprintf(line, sizeof(line), "connsys: PMIC DCXO 0x788..0x7c6:");
+
+		for (uint32_t a = 0x788; a <= 0x7c6; a += 2) {
+			used += (size_t)snprintf(line + used, sizeof(line) - used, " %04x", pmic_value(a));
+		}
+		say("%s\n", line);
+	}
 	spm = ml_io_map(SPM_PHYS, 0x1000);
 	pwr = *(volatile uint32_t *)(spm + SPM_PWR_STATUS);
 	pwr2 = *(volatile uint32_t *)(spm + SPM_PWR_STATUS_2ND);
