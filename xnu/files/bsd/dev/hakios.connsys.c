@@ -150,6 +150,10 @@ clear_bits(vm_offset_t address, uint32_t bits)
 #define PROTECTEN_STA1_1        0x258
 #define PROTECTEN_CLR           0x2a4
 #define PROTECTEN_1_CLR         0x2ac
+#define IFR3_CLR                0xc4            /* infracfg_ao CG 3 (clk-mt6789-bus.c: ifrao3_cg_regs) */
+#define IFR3_STA                0xc8
+#define IFR3_CCIF4_AP           28              /* ifrao_ccif4_ap: the consys node's "ccif" clock */
+#define CON_STA_REG             0xc14           /* INFRASYS_COMMON_AP2MD_PCCIF4_AP_PERI_AP_CCU_CONFIG */
 #define SPM_POWERON_CONFIG_EN   0x000
 #define CONN_TOP_MISC_OFF_PHYS  0x180b1000UL
 #define CONN_MCU_CONFIG_PHYS    0x18002000UL
@@ -237,6 +241,23 @@ connsys_power_on(vm_offset_t spm)
 	say("connsys: step 2: the power-on (supplies, the SPM's CONN domain, the bus protections), the CPU kept in reset\n");
 	connsys_supplies_on();
 
+	/*
+	 * consys_hw_power_ctrl(1) as mt6789.c does it (CONSYS_PWR_ON_OFF_API_AVAILABLE is 1 there): the consys node's
+	 * "ccif" clock on first -- clocks = <&infracfg_ao 56>, ifrao_ccif4_ap, CG 3 bit 28 -- then the domain, then
+	 * CON_STA_REG (infracfg_ao 0xc14) written 0. Left out here until 31 October; what was in them is said, since
+	 * Android had CONNSYS running before this boot and whatever it left there is what the ROM found.
+	 */
+	{
+		uint32_t gate = *(volatile uint32_t *)(infra + IFR3_STA);
+
+		*(volatile uint32_t *)(infra + IFR3_CLR) = 1u << IFR3_CCIF4_AP;
+		delay(10);
+		say("connsys: the CCIF4 AP clock: gate %s before, %s now (IFR3 status %#x)\n",
+		    (gate >> IFR3_CCIF4_AP) & 1 ? "off" : "on",
+		    (*(volatile uint32_t *)(infra + IFR3_STA) >> IFR3_CCIF4_AP) & 1 ? "STILL OFF" : "on",
+		    *(volatile uint32_t *)(infra + IFR3_STA));
+	}
+
 	/* consys_hw_reset_bit_set_mt6789_gen(1): the CONNSYS CPU's software reset asserted (key 0x88) */
 	value = *(volatile uint32_t *)(rgu + RGU_WDT_SWSYSRST);
 	*(volatile uint32_t *)(rgu + RGU_WDT_SWSYSRST) = (value & ~0xff001000u) | 0x88001000u;
@@ -270,6 +291,11 @@ connsys_power_on(vm_offset_t spm)
 		say("connsys: the domain did not come up as it should: nothing of CONNSYS itself is read\n");
 		return false;
 	}
+	value = *(volatile uint32_t *)(infra + CON_STA_REG);
+	*(volatile uint32_t *)(infra + CON_STA_REG) = 0;
+	delay(5000);
+	say("connsys: CON_STA_REG (infracfg_ao 0xc14) %#x, written 0 as mt6789.c does after the power-on: now %#x\n", value,
+	    *(volatile uint32_t *)(infra + CON_STA_REG));
 
 	{
 		vm_offset_t misc = ml_io_map(CONN_TOP_MISC_OFF_PHYS, 0x1000), mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000);
@@ -1922,6 +1948,33 @@ connsys_wifi(void)
 	say("connsys: step 8: Wi-Fi started, but its ready bits did not come in 2 s (SW_SYNC0 %#x)\n", *(volatile uint32_t *)wf_sync);
 }
 
+/* what CONNSYS's CPU is doing, and whether its firmware wrote a core dump (the area is zeroed in step 3) */
+static void
+connsys_dump_state(const char *why)
+{
+	vm_offset_t mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000), hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000);
+	char text[65];
+	unsigned nonzero = 0;
+
+	if (connsys_emi != 0) {
+		for (unsigned i = 0; i < 0x1000; i += 4) {
+			nonzero += *(volatile uint32_t *)(connsys_emi + CONSYS_EMI_COREDUMP + i) != 0;
+		}
+		for (unsigned i = 0; i < 64; i++) {
+			uint8_t c = *(volatile uint8_t *)(connsys_emi + CONSYS_EMI_COREDUMP + i);
+
+			text[i] = c >= 0x20 && c < 0x7f ? (char)c : '.';
+		}
+		text[64] = 0;
+	} else {
+		text[0] = 0;
+	}
+	say("connsys: %s: COM_REG0 %#x, CPU PC %#x %#x %#x, BTIF LSR %#x; core-dump area: %u of its first 1024 words "
+	    "written, it begins \"%s\"\n", why, *(volatile uint32_t *)(mcu + MCU_COM_REG0),
+	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR),
+	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), btif_rd(BTIF_LSR), nonzero, text);
+}
+
 static bool
 connsys_wmt(uint32_t steps)
 {
@@ -1943,6 +1996,7 @@ connsys_wmt(uint32_t steps)
 	wmt_step = 5;
 	connsys_btif_listen();
 	if (!wmt_command("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read))) {
+		connsys_dump_state("step 5 not answered");
 		return false;
 	}
 	if (steps < 6) {
@@ -1951,6 +2005,7 @@ connsys_wmt(uint32_t steps)
 	wmt_step = 6;
 	if (!wmt_command("STP defaults", query, sizeof(query), query_default, sizeof(query_default)) ||
 	    !wmt_command("STP set", set, sizeof(set), set_done, sizeof(set_done))) {
+		connsys_dump_state("step 6 not answered");
 		return false;
 	}
 	stp_full = true;
