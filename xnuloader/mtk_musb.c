@@ -511,8 +511,24 @@ mu_handle_event(uint32_t *event, uint64_t *size, usb_device_event_data *data)
 {
 	static uint64_t last_report;
 	static unsigned reports;
-	uint8_t usb = mu_rb(M_INTRUSB);                 /* (each read clears) */
-	uint16_t tx = mu_rw(M_INTRTX), rx = mu_rw(M_INTRRX);
+	/*
+	 * MediaTek's MUSB clears its interrupt statuses by writing the bits back (W1C: musb_core.c's
+	 * read_clear_generic_interrupt), not by reading them as Mentor's does. Run of 31 October 12:16, before
+	 * this: the host's first bus reset stayed set, every pass took it for a new one (12 million in a minute),
+	 * cleared the address SET_ADDRESS had given, and the host gave up after 6 setup packets.
+	 */
+	uint8_t usb = mu_rb(M_INTRUSB) & mu_rb(M_INTRUSBE);
+	uint16_t tx = mu_rw(M_INTRTX) & mu_rw(M_INTRTXE), rx = mu_rw(M_INTRRX) & mu_rw(M_INTRRXE);
+
+	if (rx != 0) {
+		mu_ww(M_INTRRX, rx);
+	}
+	if (tx != 0) {
+		mu_ww(M_INTRTX, tx);
+	}
+	if (usb != 0) {
+		mu_wb(M_INTRUSB, usb);
+	}
 
 	(void)rx;
 	/*
@@ -526,6 +542,9 @@ mu_handle_event(uint32_t *event, uint64_t *size, usb_device_event_data *data)
 	}
 	if (usb & INTR_RESET) {
 		mu_resets++;
+		mu_ww(M_INTRTXE, 0x1);                  /* (as after mu_start: endpoint 0; endpoint 1 when configured) */
+		mu_ww(M_INTRRXE, 0);
+		mu_wb(M_INTRUSBE, INTR_SUSPEND | INTR_RESUME | INTR_RESET | INTR_DISCONNECT);
 		mu_wb(M_FADDR, 0);
 		mu_address = 0;
 		mu_address_pending = 0;
@@ -659,9 +678,9 @@ mu_start(const usb_device_descriptor_set *set)
 	mu_ww(M_INTRTXE, 0x1);
 	mu_ww(M_INTRRXE, 0);
 	mu_wb(M_INTRUSBE, INTR_SUSPEND | INTR_RESUME | INTR_RESET | INTR_DISCONNECT);
-	(void)mu_rb(M_INTRUSB);
-	(void)mu_rw(M_INTRTX);
-	(void)mu_rw(M_INTRRX);
+	mu_ww(M_INTRRX, 0xffff);                        /* (W1C, as musb_core.c clears them at its start) */
+	mu_ww(M_INTRTX, 0xffff);
+	mu_wb(M_INTRUSB, 0xef);
 	mu_wb(M_FADDR, 0);
 	mu_wb(M_INDEX, 0);
 	mu_ww(M_CSR0, CSR0_FLUSHFIFO);
