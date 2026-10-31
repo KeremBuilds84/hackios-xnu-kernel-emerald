@@ -7,6 +7,7 @@
 #   USB=1                       the loader stays and takes commands over USB (fastboot protocol: getvar product,
 #                               oem run, get_staged log.txt ...) instead of running the kernel once; if the USB
 #                               channel does not come up it runs once all the same
+#   BOOT_OUT=...                the boot image's name (default out/emerald-boot.img; ./xl makes out/emerald-usb.img)
 #
 #   1. kernel   xnu/apply.sh, xnu-deps/setup.sh, xnu-build.sh  (needs theos + iPhoneOS16.5.sdk; LC_ALL=C)
 #   2. loader   xnuloader/build.sh                             (makes xnuloader/identity.h if missing)
@@ -60,6 +61,6 @@ if ! skip boot; then
 		${USB:+--usb} > /dev/null
 	FD_BASE=$FD_BASE FD_SIZE=$FD_SIZE PAYLOAD_BASE=$PAYLOAD_BASE UEFI_FD=$UEFI_FD DTB=$DTB UEFI_TARGET=$UEFI_TARGET \
 		BOOT_HEADER=$BOOT_HEADER APPEND_DTB=$APPEND_DTB BOOT_OS_VERSION=$BOOT_OS_VERSION \
-		BOOT_OS_PATCH_LEVEL=$BOOT_OS_PATCH_LEVEL python3 mkxnuimg.py -p out/emerald-payload.bin -o out/emerald-boot.img
-	echo "build: out/emerald-boot.img -- adb reboot bootloader; fastboot flash boot out/emerald-boot.img; fastboot reboot"
+		BOOT_OS_PATCH_LEVEL=$BOOT_OS_PATCH_LEVEL python3 mkxnuimg.py -p out/emerald-payload.bin -o ${BOOT_OUT:-out/emerald-boot.img}
+	echo "build: ${BOOT_OUT:-out/emerald-boot.img} -- adb reboot bootloader; fastboot flash boot ${BOOT_OUT:-out/emerald-boot.img}; fastboot reboot"
 fi

@@ -23,6 +23,11 @@
 #   xl memmap           the phone's memory map as its firmware reports it
 #   xl state            where is the phone right now
 #
+# emerald (Redmi Note 13 Pro 4G): XL_DEVICE=emerald. Its LK has no "fastboot boot", so `enter` flashes a
+# boot image whose loader stays on USB (devices/emerald/build.sh USB=1 -> out/emerald-usb.img) and the phone
+# boots into it -- until a normal one is flashed again, every boot is the loader's. `run`'s arguments
+# default to device.conf's BOOTARGS there; `reboot` comes back to the loader (the resident image is gone).
+#
 # Logs land in logs/. Environment for `run`:
 #   XL_CMDLINE  extra kernel boot-args; default "-v": the boot is shown as text on the phone's screen
 #               (XL_CMDLINE="" for a blank screen, XL_CMDLINE="-v systrace=1" to trace failing syscalls)
@@ -58,6 +63,8 @@ PHONE=${XDG_RUNTIME_DIR:-/tmp}/darwin-hakios-phone
 
 # one fastboot at a time (a run in one terminal, "xl screenshot" in another): each takes the lock for itself
 fb() { flock -w 90 $PHONE.lock timeout "${FB_TIMEOUT:-10}" fastboot "$@" 2>&1; }
+EMERALD=
+[ "${XL_DEVICE:-}" = emerald ] && { EMERALD=1; . devices/emerald/device.conf; : "${XL_SECS:=120}"; }
 # does the loader answer while its kernel runs (0.5 and later)? an older one answers only when the run is over
 live_loader() { fb getvar version | grep -Eq 'version: 0\.([5-9]|[1-9][0-9])'; }
 in_fastboot() { fastboot devices 2>/dev/null | grep -q fastboot; }
@@ -84,6 +91,16 @@ enter() {
 		[ "$(state)" = absent ] && { echo "xl: phone not reachable"; return 1; }
 		enter; return ;;
 	esac
+	if [ -n "$EMERALD" ]; then
+		# no "fastboot boot" in emerald's LK: the loader's USB image is flashed, and stays until a normal one is
+		USB=1 SKIP=kernel BOOT_OUT=out/emerald-usb.img devices/emerald/build.sh >/dev/null ||
+			{ echo "xl: devices/emerald/build.sh failed"; return 1; }
+		FB_TIMEOUT=60 fb flash boot out/emerald-usb.img | grep -q OKAY || { echo "xl: flashing failed"; return 1; }
+		fb reboot >/dev/null
+		sleep 8
+		wait_for loader 60 && return 0
+		echo "xl: loader did not come up on USB (state: $(state))"; return 1
+	fi
 	xnuloader/mkpayload.py -o usb-payload.bin loader.efi=$L --usb >/dev/null &&
 		./mkxnuimg.py -p usb-payload.bin -o xnu-usb.img >/dev/null || { echo "xl: image build failed"; return 1; }
 	# Right after the phone enters fastboot the first "boot" is sometimes not taken: try twice.
@@ -139,6 +156,7 @@ run() { # run <oem command> <label>
 		# A run about Wi-Fi is given the radio's own address, which is this phone's and so is kept in a
 		# file that is not in the repository: fw-wifi/mac, one line, six bytes in hexadecimal with colons.
 		local args=${XL_CMDLINE--v}
+		[ -n "$EMERALD" ] && args=${XL_CMDLINE-$BOOTARGS}
 		case " $args " in
 		*" wifi="*|*" wifi_step="*) [ -s fw-wifi/mac ] && args="$args wifi_mac=$(tr -d ' \n\r' < fw-wifi/mac)" ;;
 		esac
