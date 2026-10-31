@@ -4435,6 +4435,17 @@ usb_dummy_notify(void *event, void *ctx)
 {
 }
 
+#ifndef EFI_SUCCESS
+#define EFI_SUCCESS             0ULL
+#endif
+#ifndef EFI_INVALID_PARAMETER
+#define EFI_INVALID_PARAMETER   0x8000000000000002ULL
+#endif
+#ifndef EFI_OUT_OF_RESOURCES
+#define EFI_OUT_OF_RESOURCES    0x8000000000000009ULL
+#endif
+#include "mtk_musb.c"           /* emerald: MediaTek's MUSB behind the same protocol */
+
 static int
 usb_start(void)
 {
@@ -4451,10 +4462,6 @@ usb_start(void)
 		BS->signal_event(event);
 		BS->close_event(event);
 	}
-	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
-		print("usb: device protocol not found\n");
-		return 0;
-	}
 	set.device_descriptor = usb_dev_desc;
 	set.descriptors = &cfg;
 	set.ss_device_descriptor = usb_ss_dev_desc;
@@ -4463,11 +4470,24 @@ usb_start(void)
 	set.bos = usb_bos;
 	set.string_count = 5;
 	set.strings = strings;
+	if (str_eq(PLAT->name, "emerald")) {
+		if (!mu_start(&set)) {
+			print("usb: the MediaTek MUSB did not come up\n");
+			return 0;
+		}
+		USB = &mu_protocol;
+		goto buffers;
+	}
+	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
+		print("usb: device protocol not found\n");
+		return 0;
+	}
 	efi_status s = USB->start_ex(&set);
 	if (EFI_ERROR(s)) {
 		print("usb: start failed %x\n", s);
 		return 0;
 	}
+buffers:
 	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
 	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
 		print("usb: no transfer buffers\n");
@@ -4961,6 +4981,10 @@ efi_main(efi_handle image, efi_system_table *st)
 	if (have_payload && pi.usb_mode && usb_start()) {
 		flush_log();
 		usb_command_loop();
+	}
+	if (have_payload && pi.usb_mode && USB == NULL) {
+		print("usb: no USB channel: the run goes on as a one-shot one, its images off the microSD\n");
+		pi.usb_mode = 0;
 	}
 
 	/* One-shot mode: run the kernel that came with the image (or sweep its checkpoints), then reset. */

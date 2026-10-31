@@ -40,6 +40,7 @@ __pycache__/
 !/xnuloader/build.sh
 !/xnuloader/efi.h
 !/xnuloader/loader.c
+!/xnuloader/mtk_musb.c
 !/xnuloader/mkidentity.py
 !/xnuloader/mkpayload.py
 
