@@ -660,6 +660,8 @@ hakios_mtk_pmic_read(uint32_t address, uint16_t *value)
 	return mtk_pmic_read(address, value);
 }
 
+extern void hakios_connsys_leave(void);         /* bsd/dev/hakios.connsys.c */
+
 static void
 mtk_buttons_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -705,6 +707,21 @@ mtk_buttons_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		kp = (uint16_t)rd(mtk_kp + KP_MEM1);
 		button_look(&volume_down, !(kp & 1));
+		/*
+		 * Power and volume down held together for 2 s: the end of a run (the hand goes on holding volume down,
+		 * so the bootloader stops in fastboot). CONNSYS is turned off first, as Android leaves it, then the
+		 * phone is reset (hakios_connsys_leave) -- not left to the PMIC's own long press, after which Android
+		 * could not start its CONNSYS driver.
+		 */
+		if (power.down && volume_down.down) {
+			uint64_t since = power.since > volume_down.since ? power.since : volume_down.since, held;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - since, &held);
+			if (held >= 2 * NSEC_PER_SEC) {
+				printf("buttons: power and volume down held 2 s: leaving\n");
+				hakios_connsys_leave();
+			}
+		}
 		/* the raw words whenever they change, a few dozen times: to check the bits against a hand */
 		if ((top != last_top || kp != last_kp) && raw_shown < raw_limit) {
 			raw_shown++;

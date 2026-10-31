@@ -221,6 +221,8 @@ connsys_supplies_on(void)
 	}
 }
 
+static bool connsys_powered;                    /* the power-on was begun: there is something to turn off */
+
 static bool
 connsys_power_on(vm_offset_t spm)
 {
@@ -239,6 +241,7 @@ connsys_power_on(vm_offset_t spm)
 	};
 
 	say("connsys: step 2: the power-on (supplies, the SPM's CONN domain, the bus protections), the CPU kept in reset\n");
+	connsys_powered = true;
 	connsys_supplies_on();
 
 	/*
@@ -2114,6 +2117,88 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	usb_probe();
 	thread_terminate(current_thread());
+}
+
+/*
+ * Leaving: CONNSYS turned off as Android turns it off (mtk_wcn_consys_hw_reg_ctrl(0) on mt6789), then the phone
+ * reset -- called by the buttons when power and volume down are held together (bsd/dev/hakios.buttons.c), which is
+ * how a run is ended here. Run of 31 October 11:37: Android, started after a run that ended with the PMIC's own
+ * long-press reset, never got its CONNSYS driver going (wmt_loader: "Can't open device node(/dev/wmtdetect)", 550
+ * times; vendor.connsys.driver.ready "no") and its start never ended. Android leaves CONNSYS off when it shuts
+ * down (every run here began with "CONN power off"); this leaves it the same way.
+ *
+ * The order is Android's: CONNSYS's CPU into reset (host side), the four bus protections on (AHB TX, AXI TX, AXI RX,
+ * AHB RX: SET 0x2a0 / 0x2a8, each awaited), CON_STA_REG 0, the domain off (isolation, reset, bus clock off, power
+ * and its second half off), the PCCIF4 acks cleared, the ccif clock gated, the supplies off (VCN33, VCN28, the A-die
+ * interface pins back to GPIO mode, VCN18). Mali is left as it is: Android's own GPU driver starts from any state.
+ */
+static volatile bool connsys_leaving;
+
+void
+hakios_connsys_leave(void)
+{
+	vm_offset_t infra, spm, hif_on, gpio, pccif, rgu;
+	vm_offset_t con;
+	bool on[4];
+
+	if (connsys_leaving) {
+		return;
+	}
+	connsys_leaving = true;
+	wf_on = false;                                  /* (no more scans asked of it) */
+	infra = ml_io_map(INFRACFG_AO_PHYS, 0x1000);
+	spm = ml_io_map(SPM_PHYS, 0x1000);
+	hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000);
+	gpio = ml_io_map(GPIO_PHYS, 0x1000);
+	pccif = ml_io_map(0x1024c000UL, 0x1000);
+	rgu = ml_io_map(TOP_RGU_PHYS, 0x100);
+	con = spm + SPM_CONN_PWR_CON;
+
+	if (connsys_powered) {
+		say("connsys: LEAVING (power and volume down held): CONNSYS turned off as Android does it, then the reset\n");
+		if (wf != 0) {
+			wf_wr(WF_GLO_CFG, wf_rd(WF_GLO_CFG) & ~(GLO_TX_DMA_EN | GLO_RX_DMA_EN));     /* the WFDMA stopped */
+			delay(1000);
+		}
+		clear_bits(hif_on + HIF_ON_CFG_RSV, 1u << 7);
+		*(volatile uint32_t *)(infra + 0x2a0) = 1u << 13;
+		on[0] = bit_poll(infra + PROTECTEN_STA1, 13, 1, 10, 1000);
+		*(volatile uint32_t *)(infra + 0x2a0) = 1u << 18;
+		on[1] = bit_poll(infra + PROTECTEN_STA1, 18, 1, 100, 1000);
+		*(volatile uint32_t *)(infra + 0x2a0) = 1u << 14;
+		on[2] = bit_poll(infra + PROTECTEN_STA1, 14, 1, 100, 1000);
+		*(volatile uint32_t *)(infra + 0x2a8) = 1u << 10;
+		on[3] = bit_poll(infra + PROTECTEN_STA1_1, 10, 1, 10, 1000);
+		*(volatile uint32_t *)(infra + CON_STA_REG) = 0;
+		set_bits(con, 1u << 1);                         /* isolation */
+		clear_bits(con, 1u << 0);                       /* conn_pwr_rst_b 0 */
+		set_bits(con, 1u << 4);                         /* conn_clk_dis 1 */
+		delay(1);
+		clear_bits(con, 1u << 2);                       /* power off */
+		clear_bits(con, 1u << 3);                       /* ... its second half */
+		delay(100);
+		*(volatile uint32_t *)(pccif + 0x14) = 0xff;    /* INFRASYS_COMMON_AP2MD_PCCIF4_AP_PCCIF_ACK */
+		*(volatile uint32_t *)(infra + 0xc0) = 1u << IFR3_CCIF4_AP;    /* the ccif clock gated (CG 3 SET) */
+		pmic_write(VCN33_EN_0, 0);
+		pmic_write(VCN33_HW0_OP_CFG, 0);
+		pmic_write(VCN28_OP_EN_CLR, 1);
+		pmic_write(VCN28_HW0_OP_CFG, 0);
+		pmic_write(VCN28_EN, 0);
+		write_mask(gpio + GPIO_MODE22, 0, 0x77777770);
+		write_mask(gpio + GPIO_MODE23, 0, 0x77);
+		delay(300);
+		pmic_write(VCN18_EN, 0);
+		say("connsys: CONNSYS off: bus protections %s %s %s %s, CONN_PWR_CON %#x, PWR_STATUS %#x; VCN18 %#x VCN28 %#x "
+		    "VCN33 %#x\n", on[0] ? "on" : "NOT ON", on[1] ? "on" : "NOT ON", on[2] ? "on" : "NOT ON",
+		    on[3] ? "on" : "NOT ON", *(volatile uint32_t *)con, *(volatile uint32_t *)(spm + SPM_PWR_STATUS),
+		    pmic_value(VCN18_EN), pmic_value(VCN28_EN), pmic_value(VCN33_EN_0));
+	} else {
+		say("connsys: LEAVING (power and volume down held): CONNSYS was not turned on, the reset alone\n");
+	}
+	delay(400000);                                  /* (for the loader to copy the lines above into the log) */
+	*(volatile uint32_t *)(rgu + 0x14) = 0x1209;    /* TOPRGU WDT_SWRST: the phone reset (mtk_wdt_restart) */
+	delay(2000000);
+	say("connsys: the reset did not come: the PMIC's own long press will do it\n");
 }
 
 void
