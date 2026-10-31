@@ -1312,12 +1312,17 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 	char ssid[33] = "";
 	struct wf_heard *seen = NULL;
 
-	wf_frames++;
-	if (length > 26 && packet == 7 && frame[24] == EVENT_ID_SCAN_DONE) {   /* RX_PKT_TYPE_SW_DEFINED: an event */
+	/*
+	 * RX_PKT_TYPE_SW_DEFINED (7) is the firmware's own: an event if the half-word & 0xe00f is 0xe000, a management
+	 * frame it hands on if 0xe001 (RXM_RXD_PKT_TYPE_SW_FRAME; nicRxProcessPacketType -> nicRxProcessMgmtPacket, with
+	 * the same RX descriptor as a frame of the hardware's). Run of 31 October 10:14: the beacons came that way.
+	 */
+	if (length > 26 && packet == 7 && (type_half & 0xe00f) == 0xe000 && frame[24] == EVENT_ID_SCAN_DONE) {
 		say("connsys: step 10: EVENT_ID_SCAN_DONE on RX ring 0 (sequence %u)\n", length > 32 ? frame[32] : 0);
 		return true;
 	}
-	if (length < 20 || packet != 2) {                       /* RX_PKT_TYPE_RX_DATA */
+	wf_frames++;
+	if (length < 20 || !(packet == 2 || (packet == 7 && (type_half & 0xe00f) == 0xe001))) {
 		wf_other_frames++;
 		return false;
 	}
@@ -1347,10 +1352,20 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 		header_length = 24;
 	}
 	if (at + header_length + 12 > length) {
+		if (wf_frames <= 3) {
+			say("connsys: step 10: frame %u: %u bytes, groups %#x: the header would be at %u, past its end\n", wf_frames,
+			    length, groups, at);
+		}
 		wf_other_frames++;
 		return false;
 	}
 	header = frame + at;
+	if (wf_frames <= 3) {
+		/* the first few described, the RX descriptor only (no addresses in it): to see the layout if it is not as read */
+		say("connsys: step 10: frame %u: %u bytes, RXD %02x %02x %02x %02x %02x %02x %02x %02x, groups %#x, the 802.11 "
+		    "header at %u (length %u), frame control %02x %02x\n", wf_frames, length, frame[0], frame[1], frame[2],
+		    frame[3], frame[4], frame[5], frame[6], frame[7], groups, at, header_length, header[0], header[1]);
+	}
 	if ((header[0] & 0xfc) != 0x80 && (header[0] & 0xfc) != 0x50) {       /* beacon, probe response */
 		wf_other_frames++;
 		return false;
@@ -1495,21 +1510,22 @@ connsys_wifi_scan(void)
 			return;
 		}
 		while (wf_event(event, sizeof(event), &length, 0)) {
-			unsigned packet = length >= 4 ? (unsigned)((event[2] | event[3] << 8) >> 13) & 7 : 0;
+			unsigned half = length >= 4 ? (unsigned)(event[2] | event[3] << 8) : 0, packet = (half >> 13) & 7;
+			bool frame = packet == 2 || (packet == 7 && (half & 0xe00f) == 0xe001);
 
-			if (length > 26 && packet != 2 && event[24] == EVENT_ID_SCAN_DONE) {
+			if (length > 26 && !frame && event[24] == EVENT_ID_SCAN_DONE) {
 				wf_scan_frames();
 				say("connsys: step 10: SCAN DONE after about %u ms (event sequence %u, %u channel(s) done): %u "
 				    "network(s) heard, %u frame(s) (%u not beacons)\n", waited, event[32],
 				    length > 38 ? event[36] : 0, wf_network_count, wf_frames, wf_other_frames);
 				return;
 			}
-			if (packet == 2) {                              /* RX_PKT_TYPE_RX_DATA: a frame, on the events' ring */
+			if (frame) {                                    /* a frame (the hardware's, or one the firmware hands on) */
 				(void)wf_scan_frame(event, length < sizeof(event) ? length : sizeof(event));
 				continue;
 			}
-			say("connsys: step 10: during the scan: an event of %u bytes, packet type %u, id %#x, sequence %u\n",
-			    length, packet, length > 24 ? event[24] : 0, length > 25 ? event[25] : 0);
+			say("connsys: step 10: during the scan: an event of %u bytes, type %#x, id %#x, sequence %u\n",
+			    length, half, length > 24 ? event[24] : 0, length > 25 ? event[25] : 0);
 		}
 		delay(5000);
 	}
