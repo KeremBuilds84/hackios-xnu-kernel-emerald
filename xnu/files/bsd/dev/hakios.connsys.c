@@ -584,7 +584,7 @@ connsys_btif_init(void)
 static void
 connsys_btif_listen(void)
 {
-	char line[220];
+	char line[400];
 	size_t used = (size_t)snprintf(line, sizeof(line), "connsys: step 5: BTIF in a second:");
 	unsigned got = 0;
 
@@ -599,6 +599,18 @@ connsys_btif_listen(void)
 		snprintf(line + used, sizeof(line) - used, " nothing (LSR %#x)", btif_rd(BTIF_LSR));
 	}
 	say("%s\n", line);
+	{
+		/* where CONNSYS's CPU is before the first command, and the AP side of BTIF: for a good boot and a bad one */
+		vm_offset_t hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000), mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000);
+
+		used = (size_t)snprintf(line, sizeof(line), "connsys: before the first command: COM_REG0 %#x, PC %#x %#x; BTIF:",
+		    *(volatile uint32_t *)(mcu + MCU_COM_REG0), *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR),
+		    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR));
+		for (uint32_t r = 0x04; r <= 0x7c && used < sizeof(line) - 12; r += 4) {
+			used += (size_t)snprintf(line + used, sizeof(line) - used, " %x", btif_rd(r));
+		}
+		say("%s\n", line);
+	}
 }
 
 /*
@@ -2862,13 +2874,20 @@ connsys_dump_state(const char *why)
 {
 	vm_offset_t mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000), hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000);
 	vm_offset_t area = connsys_emi + CONSYS_EMI_COREDUMP;
-	char line[200], text[80];
+	char line[400], text[80];
 	size_t used = 0;
 	unsigned nonzero = 0, said = 0, run = 0, texts = 0;
 
 	say("connsys: %s: COM_REG0 %#x, CPU PC %#x %#x %#x, BTIF LSR %#x\n", why, *(volatile uint32_t *)(mcu + MCU_COM_REG0),
 	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR),
 	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), btif_rd(BTIF_LSR));
+	/* the AP side of BTIF, all of it but the data register (to set beside a good boot's: connsys_btif_listen) */
+	used = (size_t)snprintf(line, sizeof(line), "connsys: BTIF 0x04..0x7c:");
+	for (uint32_t r = 0x04; r <= 0x7c && used < sizeof(line) - 12; r += 4) {
+		used += (size_t)snprintf(line + used, sizeof(line) - used, " %x", btif_rd(r));
+	}
+	say("%s\n", line);
+	used = 0;
 	if (connsys_emi == 0) {
 		return;
 	}
