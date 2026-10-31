@@ -2370,7 +2370,7 @@ note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t se
  * kernel's log keeps the start of the boot and then a ring that iOS fills in seconds, and its whole
  * log reaches us only if it comes back -- not after Power + Volume down.
  */
-static const char *const tap_words[] = { "focaltech:", "touch:", "goodix:", "buttons:", "cpufreq:", "mali:", "connsys:", "apple80211:", "net: en", "usb:", "hakios-screen", "hakios: SpringBoard", "Poster", "PaperBoard", "mediaserverd", "Wallpaper", "HEIC", "rdar", "panic", "sample type 1 ", "sample type 3 " };
+static const char *const tap_words[] = { "focaltech:", "touch:", "goodix:", "buttons:", "cpufreq:", "mali:", "connsys:", "apple80211:", "net: en", "usb:", "hakios-screen", "hakios: SpringBoard", "rdar", "panic", "sample type 1 ", "sample type 3 " };
 
 static void
 tap_kernel_log(const struct kernel_live *live, uint64_t slide)

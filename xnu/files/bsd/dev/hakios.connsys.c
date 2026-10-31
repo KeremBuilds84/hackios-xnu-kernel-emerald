@@ -2196,7 +2196,20 @@ hakios_connsys_leave(void)
 		say("connsys: LEAVING (power and volume down held): CONNSYS was not turned on, the reset alone\n");
 	}
 	delay(400000);                                  /* (for the loader to copy the lines above into the log) */
-	*(volatile uint32_t *)(rgu + 0x14) = 0x1209;    /* TOPRGU WDT_SWRST: the phone reset (mtk_wdt_restart) */
+	/*
+	 * The reset as Android's own reboot asks for it: PSCI SYSTEM_RESET to the secure firmware, which writes the
+	 * watchdog's reason registers as a reboot should. Run of 31 October 12:02: TOPRGU's WDT_SWRST alone was seen
+	 * by the bootloader as a watchdog reset (a splash screen without the unlocked notice, then a second reset).
+	 * The watchdog only if PSCI comes back.
+	 */
+	{
+		register uint64_t x0 __asm__("x0") = 0x84000009;        /* PSCI_SYSTEM_RESET */
+
+		__asm__ volatile ("smc #0" : "+r" (x0) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+		    "x13", "x14", "x15", "x16", "x17", "memory");
+	}
+	delay(1000000);
+	*(volatile uint32_t *)(rgu + 0x14) = 0x1209;    /* TOPRGU WDT_SWRST (mtk_wdt_restart) */
 	delay(2000000);
 	say("connsys: the reset did not come: the PMIC's own long press will do it\n");
 }
