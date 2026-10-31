@@ -1666,6 +1666,8 @@ connsys_wifi_scan(void)
  * every ~100 ms) -- and what it heard. Joining is the next part: asked for, it answers EOPNOTSUPP, which Settings
  * shows as a network that could not be joined.
  */
+static LCK_GRP_DECLARE(wf_lock_group, "hakios-connsys");
+static LCK_MTX_DECLARE(wf_lock, &wf_lock_group);      /* the rings: one user at a time */
 static volatile bool wf_on = true, wf_scanning;
 static unsigned wf_scans_said;
 
@@ -1802,7 +1804,7 @@ struct wf_sta_record {                  /* struct CMD_UPDATE_STA_RECORD (802.11a
 	uint32_t flags;
 	uint8_t ba_size[4];
 	uint16_t pfmu;
-	uint8_t txbf[29];
+	uint8_t txbf[27];               /* fgSU_MU .. uciBfNrow, u2SmartAnt among them */
 	uint8_t padding1[3];
 	uint8_t tx_amsdu_in_ampdu, rx_amsdu_in_ampdu, padding2[2];
 	uint32_t tx_max_amsdu_in_ampdu;
@@ -1838,12 +1840,10 @@ struct wf_key {                         /* struct CMD_802_11_KEY */
 _Static_assert(sizeof(struct wf_key) == 64, "CMD_802_11_KEY is 64 bytes");
 _Static_assert(__builtin_offsetof(struct wf_bss_info, rlm) == 68, "rBssRlmParam at 68");
 _Static_assert(__builtin_offsetof(struct wf_bss_info, dbdc_band) == 90, "ucDBDCBand at 90");
-_Static_assert(__builtin_offsetof(struct wf_sta_record, ba_size) == 96, "rBaSize at 96");
+_Static_assert(__builtin_offsetof(struct wf_sta_record, ba_size) == 92, "rBaSize at 92");
+_Static_assert(__builtin_offsetof(struct wf_sta_record, tx_amsdu_in_ampdu) == 128, "ucTxAmsduInAmpdu at 128");
 
 static void wf_add_key(bool pairwise);
-
-static LCK_GRP_DECLARE(wf_lock_group, "hakios-connsys");
-static LCK_MTX_DECLARE(wf_lock, &wf_lock_group);
 
 static struct wf_heard wf_target;               /* the network joined or being joined */
 static uint8_t wf_rsn[22];                      /* our RSN element, as the association request had it */
@@ -2240,7 +2240,7 @@ wf_add_key(bool pairwise)
 	say("connsys: join: CMD_ID_ADD_REMOVE_KEY: the %s key (CCMP, index %u, entry %u)\n", pairwise ? "pairwise" : "group",
 	    k.index, k.wlan);
 	(void)wf_set(CMD_ID_ADD_REMOVE_KEY, &k, sizeof(k), "the key");
-	explicit_bzero(k.material, sizeof(k.material));
+	bzero(k.material, sizeof(k.material));
 }
 
 /* the management frame of `subtype` from the access point: true and its length, or false after `ms` */
