@@ -5,6 +5,8 @@
 #
 #   devices/emerald/log.sh            restore boot-backup.img, boot Android, save + summarise the log
 #   devices/emerald/log.sh --again    the same, then flash out/emerald-boot.img again for the next run
+#   RECOVERY=1 devices/emerald/log.sh  boot the recovery (vendor_boot's ramdisk on the stock kernel) instead of
+#                                     Android: faster, its adb shell is root, and Android's own start is left out
 #
 # The log is read with root: either grant "Shell" root once in Magisk / KernelSU, or the script falls
 # back to asking you to run one command in Termux.
@@ -20,15 +22,30 @@ OUT="$LOGDIR/uefi-$(date +%Y%m%d-%H%M%S).txt"
 
 echo ">> waiting for fastboot (hold Volume down while the phone resets)"
 until fastboot devices | grep -q .; do sleep 1; done
-fastboot flash boot "$BACKUP" && fastboot reboot || exit 1
+if [ "${RECOVERY:-0}" = 1 ]; then
+	# (there is no recovery partition here: the recovery is vendor_boot's ramdisk on boot's kernel, so the stock
+	# boot image goes back all the same)
+	fastboot flash boot "$BACKUP" && fastboot reboot recovery || exit 1
+	echo ">> waiting for the recovery"
+	adb wait-for-recovery
+	sleep 2
+	echo ">> reading ramoops"
+	adb shell "mount -t pstore pstore /sys/fs/pstore 2>/dev/null; cat /sys/fs/pstore/console-ramoops*" > "$OUT" 2>/dev/null
+else
+	fastboot flash boot "$BACKUP" && fastboot reboot || exit 1
 
-echo ">> waiting for Android"
-adb wait-for-device
-until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 2; done
+	echo ">> waiting for Android"
+	adb wait-for-device
+	until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 2; done
 
-echo ">> reading ramoops"
-if adb shell su -c "cat /sys/fs/pstore/console-ramoops*" > "$OUT" 2>/dev/null && grep -aq XNULOADER "$OUT"; then
+	echo ">> reading ramoops"
+	adb shell su -c "cat /sys/fs/pstore/console-ramoops*" > "$OUT" 2>/dev/null
+fi
+if grep -aq XNULOADER "$OUT"; then
 	:
+elif [ "${RECOVERY:-0}" = 1 ]; then
+	echo "!! nothing from the loader in the recovery's pstore ($(wc -c < "$OUT") bytes saved in $OUT)"
+	exit 1
 else
 	echo "   adb shell has no root. In Termux run:"
 	echo "     su -c 'cat /sys/fs/pstore/console-ramoops* > /sdcard/uefi-log.txt'"
