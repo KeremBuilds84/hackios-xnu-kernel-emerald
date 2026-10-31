@@ -1951,31 +1951,63 @@ connsys_wifi(void)
 	say("connsys: step 8: Wi-Fi started, but its ready bits did not come in 2 s (SW_SYNC0 %#x)\n", *(volatile uint32_t *)wf_sync);
 }
 
-/* what CONNSYS's CPU is doing, and whether its firmware wrote a core dump (the area is zeroed in step 3) */
+/*
+ * What CONNSYS's CPU is doing, and what its firmware wrote into the core-dump area (zeroed in step 3): the words
+ * written, by offset, and any text in its first 64 KB (an assert's file, line and reason are text). Run of 31
+ * October 12:28: step 6 unanswered, the PC fixed at 0x21f66 three looks running, 9 words of the area written.
+ */
 static void
 connsys_dump_state(const char *why)
 {
 	vm_offset_t mcu = ml_io_map(CONN_MCU_CONFIG_PHYS, 0x1000), hif_on = ml_io_map(CONN_HIF_ON_PHYS, 0x1000);
-	char text[65];
-	unsigned nonzero = 0;
+	vm_offset_t area = connsys_emi + CONSYS_EMI_COREDUMP;
+	char line[200], text[80];
+	size_t used = 0;
+	unsigned nonzero = 0, said = 0, run = 0, texts = 0;
 
-	if (connsys_emi != 0) {
-		for (unsigned i = 0; i < 0x1000; i += 4) {
-			nonzero += *(volatile uint32_t *)(connsys_emi + CONSYS_EMI_COREDUMP + i) != 0;
-		}
-		for (unsigned i = 0; i < 64; i++) {
-			uint8_t c = *(volatile uint8_t *)(connsys_emi + CONSYS_EMI_COREDUMP + i);
-
-			text[i] = c >= 0x20 && c < 0x7f ? (char)c : '.';
-		}
-		text[64] = 0;
-	} else {
-		text[0] = 0;
-	}
-	say("connsys: %s: COM_REG0 %#x, CPU PC %#x %#x %#x, BTIF LSR %#x; core-dump area: %u of its first 1024 words "
-	    "written, it begins \"%s\"\n", why, *(volatile uint32_t *)(mcu + MCU_COM_REG0),
+	say("connsys: %s: COM_REG0 %#x, CPU PC %#x %#x %#x, BTIF LSR %#x\n", why, *(volatile uint32_t *)(mcu + MCU_COM_REG0),
 	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR),
-	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), btif_rd(BTIF_LSR), nonzero, text);
+	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), btif_rd(BTIF_LSR));
+	if (connsys_emi == 0) {
+		return;
+	}
+	line[0] = 0;
+	for (unsigned i = 0; i < 0x10000; i += 4) {
+		uint32_t w = *(volatile uint32_t *)(area + i);
+
+		if (w == 0) {
+			continue;
+		}
+		nonzero++;
+		if (said < 24) {
+			said++;
+			used += (size_t)snprintf(line + used, sizeof(line) - used, " %x:%08x", i, w);
+			if (said % 8 == 0) {
+				say("connsys: core-dump words:%s\n", line);
+				used = 0;
+				line[0] = 0;
+			}
+		}
+	}
+	if (used != 0) {
+		say("connsys: core-dump words:%s\n", line);
+	}
+	/* the text in it, each run of 6 or more printable bytes, the first 12 */
+	for (unsigned i = 0; i <= 0x10000 && texts < 12; i++) {
+		uint8_t c = i < 0x10000 ? *(volatile uint8_t *)(area + i) : 0;
+
+		if (c >= 0x20 && c < 0x7f && run < sizeof(text) - 1) {
+			text[run++] = (char)c;
+			continue;
+		}
+		if (run >= 6) {
+			text[run] = 0;
+			say("connsys: core-dump text at %#x: \"%s\"\n", i - run, text);
+			texts++;
+		}
+		run = 0;
+	}
+	say("connsys: core-dump area: %u nonzero word(s) in its first 64 KB, %u text(s)\n", nonzero, texts);
 }
 
 static bool
