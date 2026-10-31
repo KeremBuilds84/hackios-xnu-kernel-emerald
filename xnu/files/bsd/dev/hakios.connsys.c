@@ -1429,7 +1429,7 @@ static void
 connsys_wifi_scan(void)
 {
 	static struct wf_scan_req scan;
-	static uint8_t event[600];
+	static uint8_t event[0x1000];
 	uint8_t basic[12] = { 0 }, activate[12] = { 0 }, address[6], sequence = 0;
 	uint64_t clock = mach_absolute_time();
 	uint32_t length = 0;
@@ -1481,30 +1481,42 @@ connsys_wifi_scan(void)
 		say("connsys: step 10: the scan request was not taken by the DMA\n");
 		return;
 	}
+	/*
+	 * Run of 31 October 10:02: the beacons came on RX ring 1, the events' ring, as frames (packet type
+	 * RX_PKT_TYPE_RX_DATA, 350 bytes) -- not on ring 0 -- and one a pass of 100 ms was taken off it, so most were
+	 * lost to the full ring. Now both rings are emptied every 5 ms, and what is a frame on either is looked at.
+	 */
 	wf_scan_done_on_ring0 = false;
-	for (unsigned waited = 0; waited < 8000; waited += 100) {
+	for (unsigned waited = 0; waited < 8000; waited += 5) {
 		wf_scan_frames();
 		if (wf_scan_done_on_ring0) {
-			say("connsys: step 10: SCAN DONE after about %u ms: %u network(s) heard, %u frame(s) on RX ring 0 (%u not "
-			    "beacons)\n", waited, wf_network_count, wf_frames, wf_other_frames);
+			say("connsys: step 10: SCAN DONE after about %u ms: %u network(s) heard, %u frame(s) (%u not beacons)\n",
+			    waited, wf_network_count, wf_frames, wf_other_frames);
 			return;
 		}
-		if (wf_event(event, sizeof(event), &length, 100)) {
-			if (length > 26 && event[24] == EVENT_ID_SCAN_DONE) {
+		while (wf_event(event, sizeof(event), &length, 0)) {
+			unsigned packet = length >= 4 ? (unsigned)((event[2] | event[3] << 8) >> 13) & 7 : 0;
+
+			if (length > 26 && packet != 2 && event[24] == EVENT_ID_SCAN_DONE) {
 				wf_scan_frames();
 				say("connsys: step 10: SCAN DONE after about %u ms (event sequence %u, %u channel(s) done): %u "
-				    "network(s) heard, %u frame(s) on RX ring 0 (%u not beacons)\n", waited, event[32],
+				    "network(s) heard, %u frame(s) (%u not beacons)\n", waited, event[32],
 				    length > 38 ? event[36] : 0, wf_network_count, wf_frames, wf_other_frames);
 				return;
 			}
-			say("connsys: step 10: during the scan: an event of %u bytes, id %#x, sequence %u\n", length,
-			    length > 24 ? event[24] : 0, length > 25 ? event[25] : 0);
+			if (packet == 2) {                              /* RX_PKT_TYPE_RX_DATA: a frame, on the events' ring */
+				(void)wf_scan_frame(event, length < sizeof(event) ? length : sizeof(event));
+				continue;
+			}
+			say("connsys: step 10: during the scan: an event of %u bytes, packet type %u, id %#x, sequence %u\n",
+			    length, packet, length > 24 ? event[24] : 0, length > 25 ? event[25] : 0);
 		}
+		delay(5000);
 	}
-	say("connsys: step 10: no EVENT_ID_SCAN_DONE in 8 s: %u network(s) heard, %u frame(s) on RX ring 0 (%u not "
-	    "beacons); RX ring 0 CPU %u DMA %u, RX ring 1 CPU %u DMA %u, INT_STA %#x\n", wf_network_count, wf_frames,
-	    wf_other_frames, wf_rd(WF_RX_RING(WF_DATA_RING, 8)), wf_rd(WF_RX_RING(WF_DATA_RING, 0xc)),
-	    wf_rd(WF_RX_RING(WF_EVENT_RING, 8)), wf_rd(WF_RX_RING(WF_EVENT_RING, 0xc)), wf_rd(WF_INT_STA));
+	say("connsys: step 10: no EVENT_ID_SCAN_DONE in 8 s: %u network(s) heard, %u frame(s) (%u not beacons); RX ring 0 "
+	    "CPU %u DMA %u, RX ring 1 CPU %u DMA %u, INT_STA %#x\n", wf_network_count, wf_frames, wf_other_frames,
+	    wf_rd(WF_RX_RING(WF_DATA_RING, 8)), wf_rd(WF_RX_RING(WF_DATA_RING, 0xc)), wf_rd(WF_RX_RING(WF_EVENT_RING, 8)),
+	    wf_rd(WF_RX_RING(WF_EVENT_RING, 0xc)), wf_rd(WF_INT_STA));
 }
 
 static uint32_t wifi_steps;
