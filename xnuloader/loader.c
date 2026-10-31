@@ -4990,6 +4990,13 @@ efi_main(efi_handle image, efi_system_table *st)
 	/* One-shot mode: run the kernel that came with the image (or sweep its checkpoints), then reset. */
 	if (have_payload && !pi.usb_mode) {
 		sd_load_images();
+		/*
+		 * emerald: the USB channel up beside the run as well, so that its log can be fetched while it goes on
+		 * (fastboot oem log; fastboot get_staged FILE) instead of from ramoops in Android afterwards
+		 */
+		if (str_eq(PLAT->name, "emerald") && usb_start()) {
+			print("usb: up beside the run: fastboot oem log, then fastboot get_staged FILE, any time\n");
+		}
 	}
 	if (have_payload && pi.sweep) {
 		checkpoint_sweep();

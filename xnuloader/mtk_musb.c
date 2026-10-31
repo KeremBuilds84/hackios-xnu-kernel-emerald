@@ -590,9 +590,10 @@ mu_handle_event(uint32_t *event, uint64_t *size, usb_device_event_data *data)
 static efi_status EFIAPI
 mu_allocate(uint64_t size, void **buffer)
 {
-	uint64_t pages = (size + 4095) / 4096, address = 0;
+	uint64_t pages = (size + 4095) / 4096, address = 0xffffffffULL;
 
-	if (EFI_ERROR(BS->allocate_pages(0 /* AllocateAnyPages */, 2 /* EfiLoaderData */, pages, &address))) {
+	/* below 4 GB: the kernel's window is claimed above it, and these stay in use while it runs */
+	if (EFI_ERROR(BS->allocate_pages(1 /* AllocateMaxAddress */, 2 /* EfiLoaderData */, pages, &address))) {
 		return EFI_OUT_OF_RESOURCES;
 	}
 	*buffer = (void *)(uintptr_t)address;
