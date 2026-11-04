@@ -456,17 +456,61 @@ mali_job(vm_offset_t mali, uint32_t type, unsigned word, uint32_t value, const c
 }
 
 /*
- * Three WRITE_VALUE jobs, one after another, each at its own word of the test page: type 3 (zero: Mesa's
- * MALI_SET_VALUE_ZERO, the one value of this enum Mesa's older headers name), 6 (immediate 32-bit, by the
- * genxml enum) and 7 (immediate 64-bit). Run on 2026-10-29, type 6 ended "done" (header status 1) and its
- * word stayed as it was: these tell a wrong enum from a write that does not reach memory.
+ * Every WRITE_VALUE type, one after another, each at its own word of the test page, then the GPU's caches
+ * cleaned and invalidated by command (GPU_COMMAND CLEAN_INV_CACHES, waited for in GPU_IRQ_RAWSTAT bit 17) and
+ * every word read again. Run of 31 October 17:45: type 7 (immediate 64) wrote its word; types 3 (zero) and 6
+ * (immediate 32) ended "done" and left theirs as they were. If the words appear after the command, the end-of-job
+ * flush is what is missing; if only the 64-bit types ever write, the sub-64-bit writes are lost on the way to
+ * memory (its attributes); if the 8/16/32 types write elsewhere, the enum is not Mesa's.
  */
+#define GPU_CMD_CLEAN_INV_CACHES        0x08
+#define GPU_IRQ_CLEAN_CACHES_COMPLETED  (1u << 17)
+
 static void
 mali_first_job(vm_offset_t mali)
 {
-	mali_job(mali, 3, 300, 0, "zero (type 3)");
-	mali_job(mali, 6, 256, WRITE_MAGIC, "immediate 32 (type 6)");
-	mali_job(mali, 7, 320, WRITE_MAGIC, "immediate 64 (type 7)");
+	static const struct {
+		uint32_t type;
+		unsigned word;
+		const char *what;
+	} jobs[] = {
+		{ 1, 200, "cycle counter (type 1)" }, { 2, 210, "timestamp (type 2)" }, { 3, 300, "zero (type 3)" },
+		{ 4, 220, "immediate 8 (type 4)" }, { 5, 230, "immediate 16 (type 5)" }, { 6, 256, "immediate 32 (type 6)" },
+		{ 7, 320, "immediate 64 (type 7)" },
+	};
+	volatile uint32_t *target;
+	uint32_t raw = 0;
+	unsigned t;
+
+	for (unsigned i = 0; i < sizeof(jobs) / sizeof(jobs[0]); i++) {
+		mali_job(mali, jobs[i].type, jobs[i].word, WRITE_MAGIC, jobs[i].what);
+	}
+	if (test_page == NULL) {
+		return;
+	}
+	wr(mali + GPU_IRQ_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	wr(mali + GPU_COMMAND, GPU_CMD_CLEAN_INV_CACHES);
+	for (t = 0; t < 100000; t += 10) {
+		raw = rd(mali + GPU_IRQ_RAWSTAT);
+		if (raw & GPU_IRQ_CLEAN_CACHES_COMPLETED) {
+			break;
+		}
+		delay(10);
+	}
+	for (uintptr_t line = (uintptr_t)test_page; line < (uintptr_t)test_page + 4096; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	say("mali: the GPU's caches cleaned and invalidated: %s in %u us (GPU_IRQ_RAWSTAT %#x)\n",
+	    (raw & GPU_IRQ_CLEAN_CACHES_COMPLETED) ? "done" : "NOT DONE", t, raw);
+	target = (volatile uint32_t *)test_page;
+	for (unsigned i = 0; i < sizeof(jobs) / sizeof(jobs[0]); i++) {
+		unsigned w = jobs[i].word;
+
+		say("mali: after it all, %s: words %u..%u %#x %#x %#x %#x (untouched: %#x %#x %#x %#x)\n", jobs[i].what,
+		    w - 1, w + 2, target[w - 1], target[w], target[w + 1], target[w + 2], 0x4d414c49u, w / 2 * 2 == w ? w / 2 :
+		    0x4d414c49u, w / 2 * 2 == w ? 0x4d414c49u : (w + 1) / 2, w / 2 * 2 == w ? (w + 2) / 2 : 0x4d414c49u);
+	}
 }
 
 static void
