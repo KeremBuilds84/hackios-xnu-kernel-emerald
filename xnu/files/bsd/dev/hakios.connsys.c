@@ -2950,6 +2950,14 @@ connsys_wmt(uint32_t steps)
 	stp_wait_ms = 2000;
 	wmt_step = 5;
 	wmt_first_done = false;
+	/*
+	 * BTIF brought up only now, CONNSYS powered and its ROM in its idle loop -- Android's btif_open comes after
+	 * CONSYS-HW-PWR-ON. The Infinix Hot 20's port (MT6768, oosexgang/hackios-xnu-kernel branch mtk,
+	 * redwood_connsys.c) found it so: with BTIF up before the power-on, its line was there while the ROM started,
+	 * and the first command after was lost (its runs 357-372, all but three). Ours brought it up before the
+	 * power-on until 6 November, and lost the first command about one boot in two (runs of 31 October).
+	 */
+	connsys_btif_init();
 	connsys_btif_listen();
 	if (!wmt_command("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read))) {
 		connsys_dump_state("step 5 not answered");
@@ -3028,9 +3036,6 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	PE_parse_boot_argn("connsys_coclock", &coclock, sizeof(coclock));
-	if (steps >= 5) {
-		connsys_btif_init();            /* before CONNSYS is powered, as Android does it */
-	}
 	if (!connsys_power_on(spm)) {
 		say("connsys: stopping: the power-on did not end as it should\n");
 		thread_terminate(current_thread());
@@ -3063,14 +3068,7 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		connsys_power_off();
 		delay(500000);
 		btif_woken = false;
-		btif_first_wake_ms = 500;
-		/* the second power-on: the XO ack not waited for; the third: no co-clock at all (the platform's own 0) */
-		connsys_osc_no_ack = true;
-		if (attempt == 2) {
-			coclock = 0;
-		}
-		say("connsys: the next power-on: co-clock %u, the XO ack not waited for\n", coclock);
-		connsys_btif_init();
+		/* (the XO ack unmasked and co-clock 0 in a power-on done again, run of 31 October 17:45: no change) */
 		if (!connsys_power_on(spm)) {
 			say("connsys: stopping: the power-on did not end as it should\n");
 			break;
