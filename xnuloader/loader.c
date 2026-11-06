@@ -3372,6 +3372,8 @@ kernel_memory_diff(const struct mach_header_64 *mh, const uint8_t *file, uint64_
 static const uint8_t *sd_md1;
 static uint64_t sd_md1_size;
 
+static uint8_t sd_last_mtime[16];       /* the modification time of the file sd_open opened last */
+
 static efi_file *
 sd_open(const char16 *path, uint64_t *size)
 {
@@ -3401,6 +3403,7 @@ sd_open(const char16 *path, uint64_t *size)
 			continue;
 		}
 		*size = ((const efi_file_info *)info_buf)->file_size;
+		memcpy(sd_last_mtime, info_buf + 56, sizeof(sd_last_mtime));   /* EFI_FILE_INFO.ModificationTime */
 		print("sd: volume %d has it, %d bytes\n", i, *size);
 		BS->free_pool(handles);
 		return f;
@@ -3548,6 +3551,35 @@ sd_tune(void)
 	    best ? "" : " (no clock read a good sector 0)");
 }
 
+/*
+ * system.apfs kept across a reboot: the RAM outlives a warm reset (ramoops lives on it), so a record one page past
+ * the image -- its size, where it is, the file's modification time and a hash of all of it -- lets the next boot
+ * check the image still there instead of reading 3.5 minutes of card. Any change (the file, the place, a byte of
+ * the image: UEFI's own use of the RAM, a kernel that wrote to md0) and it is read again. The record's page is
+ * kept out of the kernel's way with the image's (run_kernel).
+ */
+#define MD0_KEPT_MAGIC  0x30444d494b414855ULL   /* "HAKIMD0" */
+struct md0_kept {
+	uint64_t magic, size, base, hash;
+	uint8_t mtime[16];
+};
+
+static uint64_t
+md0_hash(const uint8_t *image, uint64_t size)
+{
+	const uint64_t *w = (const uint64_t *)image;
+	uint64_t a = 0x9e3779b97f4a7c15ULL, b = 0xc2b2ae3d27d4eb4fULL, n = size / 8;
+
+	for (uint64_t i = 0; i + 1 < n; i += 2) {
+		a = (a ^ w[i]) * 0x100000001b3ULL;
+		b = (b ^ w[i + 1]) * 0x9e3779b97f4a7c15ULL;
+	}
+	for (uint64_t i = n & ~1ULL; i < size; i++) {
+		a = (a ^ image[i]) * 0x100000001b3ULL;
+	}
+	return a ^ (b >> 1) ^ size;
+}
+
 static void
 sd_load_images(void)
 {
@@ -3693,9 +3725,42 @@ sd_load_images(void)
 		return;
 	}
 	resident_rd_size = 0;
-	if (sd_read_all(f, (uint8_t *)(uintptr_t)(win_base + RESIDENT_RD_OFFSET), size)) {
-		resident_rd_size = size;
-		print("sd: system.apfs is resident at %x: md0, the root\n", win_base + RESIDENT_RD_OFFSET);
+	{
+		uint8_t *image = (uint8_t *)(uintptr_t)(win_base + RESIDENT_RD_OFFSET);
+		struct md0_kept *kept = (struct md0_kept *)(image + ((size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1)));
+		uint64_t started = READ_SYSREG(CNTVCT_EL0), hash;
+
+		if (kept->magic == MD0_KEPT_MAGIC && kept->size == size && kept->base == (uint64_t)(uintptr_t)image &&
+		    memcmp(kept->mtime, sd_last_mtime, sizeof(kept->mtime)) == 0) {
+			hash = md0_hash(image, size);
+			print("sd: system.apfs of the last boot still in memory? hash %x, kept %x (%d ms): %s\n", hash, kept->hash,
+			    (READ_SYSREG(CNTVCT_EL0) - started) * 1000 / READ_SYSREG(CNTFRQ_EL0), hash == kept->hash ?
+			    "YES, the card is not read" : "no, read again");
+			if (hash == kept->hash) {
+				resident_rd_size = size;
+				print("sd: system.apfs is resident at %x: md0, the root (kept from the last boot)\n", image);
+				f->close(f);
+				return;
+			}
+		} else {
+			print("sd: no system.apfs kept from the last boot (%s)\n", kept->magic != MD0_KEPT_MAGIC ? "none there" :
+			    kept->size != size ? "another size" : kept->base != (uint64_t)(uintptr_t)image ? "another place" :
+			    "the file has changed");
+		}
+		kept->magic = 0;
+		if (sd_read_all(f, image, size)) {
+			resident_rd_size = size;
+			print("sd: system.apfs is resident at %x: md0, the root\n", image);
+			started = READ_SYSREG(CNTVCT_EL0);
+			kept->hash = md0_hash(image, size);
+			kept->size = size;
+			kept->base = (uint64_t)(uintptr_t)image;
+			memcpy(kept->mtime, sd_last_mtime, sizeof(kept->mtime));
+			kept->magic = MD0_KEPT_MAGIC;
+			__asm__ volatile ("dc civac, %0\n\tdsb sy" : : "r" (kept) : "memory");   /* (into the RAM itself) */
+			print("sd: system.apfs's hash %x (%d ms), kept beside it for the next boot\n", kept->hash,
+			    (READ_SYSREG(CNTVCT_EL0) - started) * 1000 / READ_SYSREG(CNTFRQ_EL0));
+		}
 	}
 	f->close(f);
 }
@@ -3807,7 +3872,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (resident_rd_size != 0) {
 		uint64_t res_pa = phys_base + RESIDENT_RD_OFFSET;
-		uint64_t res_size = (resident_rd_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+		uint64_t res_size = ((resident_rd_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1)) + PAGE_SIZE_MAX;
+		/* (one page more: the record of sd_load_images, kept for the next boot) */
 
 		if (kern_hi + rd_size > res_pa) {
 			print("kernel and ramdisk overlap the resident image\n");
