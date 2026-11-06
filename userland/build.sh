@@ -411,12 +411,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 	for f in bd_m20gl.elf regdb_xiaomi.bin; do
 		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
 	done
-	# the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and
-	# so not in the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1)
-	rm -f root/fw/network
-	# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
-	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
 fi
+# the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and
+# so not in the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1 on
+# redwood; on emerald hakios.connsys.c joins it as soon as the radio is up, wifi_file=0 not)
+rm -f root/fw/network
+# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
+if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then mkdir -p root/fw; install -m 0600 ../fw-wifi/network root/fw/network; fi
 # ... and emerald's Wi-Fi/Bluetooth firmware (MediaTek CONNSYS, bsd/dev/hakios.connsys.c, connsys=4): the MCU's, Bluetooth's
 # and Wi-Fi's RAM code for an MT6631 A-die ("1d"), from the phone's /vendor/firmware -- devices/emerald/pull-firmware.sh
 # puts it in ../fw-emerald/vendor-firmware (1.8 MB with the Wi-Fi RAM code, connsys=8; the vendor's, never in the repository)

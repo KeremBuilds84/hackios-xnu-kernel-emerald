@@ -8,6 +8,9 @@
 #                               oem run, get_staged log.txt ...) instead of running the kernel once; if the USB
 #                               channel does not come up it runs once all the same
 #   BOOT_OUT=...                the boot image's name (default out/emerald-boot.img; ./xl makes out/emerald-usb.img)
+#   ROOT=userland/root.apfs     the small image in the boot image (md1), instead of \hackios\root.apfs off the microSD:
+#                               a root.apfs just built by userland/build.sh (with fw-wifi/network in it, say) is
+#                               used without copying it to the card
 #
 #   1. kernel   xnu/apply.sh, xnu-deps/setup.sh, xnu-build.sh  (needs theos + iPhoneOS16.5.sdk; LC_ALL=C)
 #   2. loader   xnuloader/build.sh                             (makes xnuloader/identity.h if missing)
@@ -57,7 +60,9 @@ if ! skip boot; then
 	echo "build: kernel sha256 $(sha256sum $K | cut -c1-16)..."
 	# one-shot: loader, kernel and arguments together; the loader runs the kernel for DEFAULT_SECS
 	# (iOS from the microSD), copies the log into ramoops, then resets
-	python3 xnuloader/mkpayload.py -o out/emerald-payload.bin loader.efi=$L kernel=$K \
+	[ -z "${ROOT:-}" ] || [ -f "$ROOT" ] || die "no $ROOT: build it (userland/build.sh) or leave ROOT out"
+	[ -z "${ROOT:-}" ] || echo "build: the small image is $ROOT ($(stat -c %s "$ROOT") bytes), not the card's"
+	python3 xnuloader/mkpayload.py -o out/emerald-payload.bin loader.efi=$L kernel=$K ${ROOT:+ramdisk=$ROOT} \
 		--cmdline "loader_return_after=$DEFAULT_SECS epoch=$(date +%s) ${VERBOSE:+-v }$BOOTARGS" ${SWEEP:+--sweep} \
 		${USB:+--usb} > /dev/null
 	FD_BASE=$FD_BASE FD_SIZE=$FD_SIZE PAYLOAD_BASE=$PAYLOAD_BASE UEFI_FD=$UEFI_FD DTB=$DTB UEFI_TARGET=$UEFI_TARGET \

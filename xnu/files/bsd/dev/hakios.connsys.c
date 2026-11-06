@@ -2749,6 +2749,37 @@ connsys_wifi_station(void)
 	memcpy(wf_sta_ops.address, wf_address, 6);
 	hakios_sta_attach(&wf_sta_ops);
 	say("connsys: step 11: THE RADIO IS GIVEN TO iOS: scans and joins come here now\n");
+	{
+		/*
+		 * The network of fw/network in the small image (userland/build.sh puts fw-wifi/network there: the name on the
+		 * first line, the passphrase on the second), joined at once without Settings -- as the other ports do
+		 * (hakios.wifi.c, join_given). Runs of 6 November: wifid never asked for the join (no ASSOCIATE), so the
+		 * radio's own join is tried this way while that is found. wifi_file=0 leaves it to Settings.
+		 */
+		static struct hakios_sta_join what;
+		unsigned name_length = sizeof(what.ssid), passphrase_length = sizeof(what.passphrase) - 1;
+		uint32_t given = 1;
+		int error;
+
+		if (PE_parse_boot_argn("wifi_file", &given, sizeof(given)) && given == 0) {
+			say("connsys: step 11: wifi_file=0: no network joined from the file, the radio waits for Settings\n");
+			return;
+		}
+		bzero(&what, sizeof(what));
+		if (!hakios_wifi_network(what.ssid, &name_length, what.passphrase, &passphrase_length)) {
+			say("connsys: step 11: no network in fw/network of the small image (or not a name and a passphrase of 8 to "
+			    "63): the radio waits for Settings\n");
+			bzero(&what, sizeof(what));
+			return;
+		}
+		what.ssid_length = (uint8_t)name_length;
+		what.passphrase_length = (uint8_t)passphrase_length;
+		what.security = HAKIOS_STA_WPA2_PSK;
+		error = hakios_sta_ask_join_standing(&what);
+		bzero(&what, sizeof(what));
+		say("connsys: step 11: THE NETWORK OF fw/network (a name of %u bytes, a passphrase of %u) is to be joined now%s%d\n",
+		    name_length, passphrase_length, error == 0 ? ": asked, " : ": NOT ASKED, error ", error);
+	}
 }
 
 /*
