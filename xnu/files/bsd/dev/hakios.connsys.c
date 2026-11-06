@@ -1943,6 +1943,7 @@ static volatile int wf_handshake;               /* what lx_wpa_message() last sa
 static volatile bool wf_joined, wf_keys, wf_lost;
 static uint16_t wf_rates, wf_basic, wf_aid;
 static uint8_t wf_phy_types, wf_ch_token;
+static uint8_t wf_group_cipher = 4;            /* the network's group cipher: 4 CCMP, 2 TKIP (wf_protection) */
 static volatile bool wf_ch_granted;
 static int wf_last_error;
 static unsigned wf_rx_said, wf_tx_said, wf_data_in, wf_data_out;
@@ -2374,11 +2375,24 @@ wf_add_key(bool pairwise)
 	k.length = 16;
 	k.wlan = pairwise ? WF_AP_WLAN : WF_BMC_WLAN;
 	memcpy(k.material, pairwise ? wf_wpa.pairwise : wf_wpa.group, 16);
+	if (!pairwise && wf_group_cipher == 2) {
+		/*
+		 * TKIP's group key: 32 bytes, the key and two Michael keys. The handshake carries them as the access point
+		 * sees them (its TX MIC key at 16, its RX at 24); a station's driver is given them its own way round, TX at 16
+		 * and RX at 24 -- wpa_supplicant swaps the two (wpa_supplicant_install_gtk) before nl80211, and gen4m hands
+		 * the firmware what it is given (wlanoidSetAddKey).
+		 */
+		k.algorithm = 2;                                /* CIPHER_SUITE_TKIP */
+		k.length = 32;
+		memcpy(k.material + 16, wf_wpa.group + 24, 8);
+		memcpy(k.material + 24, wf_wpa.group + 16, 8);
+	}
 	if (!pairwise) {
 		memcpy(k.rsc, wf_wpa.group_counter, 8);
 	}
-	say("connsys: join: CMD_ID_ADD_REMOVE_KEY: the %s key (CCMP, index %u, entry %u)\n", pairwise ? "pairwise" : "group",
-	    k.index, k.wlan);
+	say("connsys: join: CMD_ID_ADD_REMOVE_KEY: the %s key (%s, %u bytes, index %u, entry %u)%s\n", pairwise ? "pairwise" :
+	    "group", k.algorithm == 2 ? "TKIP" : "CCMP", k.length, k.index, k.wlan, !pairwise && k.length != wf_wpa.group_length ?
+	    ": NOT THE LENGTH THE HANDSHAKE GAVE" : "");
 	(void)wf_set(CMD_ID_ADD_REMOVE_KEY, &k, sizeof(k), "the key");
 	bzero(k.material, sizeof(k.material));
 }
@@ -2411,6 +2425,7 @@ wf_protection(const struct wf_heard *n, bool *protected)
 	unsigned count;
 
 	*protected = rsn != NULL;
+	wf_group_cipher = 4;
 	if (rsn == NULL) {
 		return (n->capability & 0x10) ? "it is protected by something older than WPA2" : NULL;
 	}
@@ -2419,9 +2434,14 @@ wf_protection(const struct wf_heard *n, bool *protected)
 	if (end - at < 8 || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
 		return "its RSN element is not one this reads";
 	}
-	if (at[5] != 4) {
-		return "its group cipher is not CCMP (TKIP)";
+	/*
+	 * The group cipher: CCMP, or TKIP beside a CCMP pairwise one -- a "WPA/WPA2" access point, as many are (run of
+	 * 6 November 21:45: the access point tried is one). Frames to everybody are then TKIP's, between the two CCMP's.
+	 */
+	if (at[5] != 4 && at[5] != 2) {
+		return "its group cipher is neither CCMP nor TKIP";
 	}
+	wf_group_cipher = at[5];
 	count = at[6] | at[7] << 8;
 	at += 8;
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
@@ -2528,6 +2548,7 @@ wf_join_locked(const struct hakios_sta_join *what)
 		wf_rsn[0] = 48;
 		wf_rsn[1] = 20;
 		memcpy(wf_rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
+		wf_rsn[7] = wf_group_cipher;                    /* (the group cipher must be the network's own) */
 		wf_wpa.rsn = wf_rsn;
 		wf_wpa.rsn_length = 22;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
