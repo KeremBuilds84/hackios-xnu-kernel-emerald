@@ -1973,6 +1973,27 @@ wf_tx_ethernet(const uint8_t *ethernet, uint32_t length, bool protect)
 	if (length < 14 || length > HAKIOS_NET_FRAME_MAX) {
 		return false;
 	}
+	if (!protect && ethernet[12] == 0x88 && ethernet[13] == 0x8e) {
+		/*
+		 * EAPOL before the keys: gen4m's security frame (nic_txd_v1_compose_security_frame) -- Ethernet II to the
+		 * MCU's queue 1, packet format 2 (a command), and the BSS's lowest basic rate fixed in the TXD. The Infinix
+		 * Hot 20's MT6768 port (branch mtk, redwood_mtkwifi.c, its runs 449 on) sends message 2 so and is answered;
+		 * without the fixed rate and with packet format 0 (as ours of 31 October 17:22) nothing came back.
+		 */
+		const uint16_t rate = (wf_basic & 0xf) ? 0x00 : 0x4b;  /* RATE_CCK_1M_LONG, RATE_OFDM_6M */
+
+		count = (uint16_t)(32 + length);
+		memcpy(txd, &count, 2);
+		txd[2] = (12 + 4) / 2;
+		txd[3] = 0x80 | 1u << 2;                        /* port MCU, queue MCU_Q1 */
+		txd[4] = WF_AP_WLAN;
+		txd[5] = 0x80 | 1u << 4;                        /* long format, not 802.11, Ethernet II */
+		txd[7] = 2;                                     /* TXD_PKT_FORMAT_COMMAND */
+		txd[11] |= 1u << 7;                             /* TX_DESC_FIXED_RATE */
+		memcpy(txd + 12, &limit, 2);
+		memcpy(txd + 26, &rate, 2);
+		return wf_ring_send(txd, ethernet, length);
+	}
 	bzero(frame, 24);
 	frame[0] = 0x08;                                        /* data */
 	frame[1] = (uint8_t)(0x01 | (protect ? 0x40 : 0));      /* to the DS; protected once the keys are in */
@@ -2059,7 +2080,7 @@ wf_rx_ethernet(const uint8_t *frame, uint32_t length)
 			if (!wf_tx_ethernet(reply, 14 + reply_length, wf_keys)) {
 				say("connsys: join: the handshake's answer was not taken by the DMA\n");
 			} else {
-				say("connsys: join: the handshake's answer went out (%u bytes, as an 802.11 data frame)\n",
+				say("connsys: join: the handshake's answer went out (%u bytes, as a security frame at the lowest rate)\n",
 				    reply_length);
 			}
 		}
