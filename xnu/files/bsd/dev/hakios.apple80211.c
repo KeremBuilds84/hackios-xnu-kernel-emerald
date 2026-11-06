@@ -41,6 +41,29 @@
 #include <sys/hakios.input.h>
 #include <sys/hakios.net.h>
 #include <sys/hakios.sta.h>
+
+/* into the loader's log too (what "fastboot oem log" fetches): after boot printf reaches os_log only */
+extern void loader_log_putc(char c) __attribute__((weak));
+
+static void
+kept(const char *format, ...) __printflike(1, 2);
+
+static void
+kept(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	if (loader_log_putc != NULL) {
+		for (const char *c = line; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
+	}
+	printf("%s", line);
+}
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
@@ -557,7 +580,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	error = hakios_sta_ask_join(what);
 out:
 	/* (always said, not counted with the rest: run of 6 November 20:25 had the 800 said by then, and a join unseen) */
-	printf("apple80211: iOS ASKS TO JOIN%s: %s%d\n", said, error == 0 ? "handed to the station, " : "REFUSED here, error ",
+	kept("apple80211: iOS ASKS TO JOIN%s: %s%d\n", said, error == 0 ? "handed to the station, " : "REFUSED here, error ",
 	    error);
 	if (asked != NULL) {
 		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
@@ -727,6 +750,20 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	}
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
+	{
+		/* every set but the scans (few: power, join, leave...) and the first refusal of each kind of get: kept */
+		static uint8_t refused_said[512];
+		unsigned t = request->req_type;
+
+		if ((is_set && t != 10) || (error != 0 && t < sizeof(refused_said) * 8 && !(refused_said[t / 8] & (1u << (t % 8))))) {
+			if (!is_set) {
+				refused_said[t / 8] |= (uint8_t)(1u << (t % 8));
+			}
+			kept("apple80211: %s %s %u (%s), value %d, %u bytes: %s %d%s\n", who, is_set ? "sets" : "gets", t,
+			    type_name(t), request->req_val, request->req_len, error == 0 ? "answered" : "REFUSED, error", error,
+			    is_set || error == 0 ? "" : " (the first time; not said again)");
+		}
+	}
 	note(request, is_set, error);
 	/* (a request that is repeated for ever is said a few hundred times) */
 	if (said < 800) {
