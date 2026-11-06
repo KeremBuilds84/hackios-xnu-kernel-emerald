@@ -561,10 +561,55 @@ connsys_start_cpu(vm_offset_t spm __unused, uint32_t steps)
 #define BTIF_FAKELCR            0x0c
 #define BTIF_LSR                0x14            /* bit 0 data in, bit 6 Tx FIFO empty */
 #define BTIF_DMA_EN             0x4c
+#define BTIF_TRI_LVL            0x60            /* bits 0-3 Tx threshold, 4-6 Rx threshold, 7 loop-back */
 #define BTIF_WAK                0x64
 #define BTIF_HANDSHAKE          0x6c
 #define IFR0_CLR                0x84
 #define IFR0_STA                0x90
+#define IFR5_CLR                0xd4            /* infracfg_ao IFRAO5 (clk-mt6789-bus.c): bit 31 ifrao_ap_dma */
+#define IFR5_STA                0xd8
+
+/*
+ * BTIF's transmit through the AP DMA, as Android's driver has it (btif's ENABLE_BTIF_TX_DMA): the bytes into a ring
+ * in memory (the "virtual FIFO"), and the DMA moves them into BTIF without a gap. The Infinix Hot 20's port
+ * (MT6768: the same BTIF, the same DMA) found the processor's own writes to the FIFO losing and garbling bytes --
+ * none of 20 loop-backs came back whole -- and with the DMA 20 of 20 (its run 398); here the first command is lost
+ * whole boots at a time. The channel is btif@1100c000's second register block in the phone's device tree
+ * (0x10217b00, receive's 0x10217b80); its registers are MediaTek's UART AP DMA's (Linux's mtk-uart-apdma.c);
+ * its clock "apdmac" (CLK_IFRAO_AP_DMA, 61): ifrao_ap_dma, IFRAO5 bit 31, under ifrao_apdma_pseudo, IFRAO0 bit 12
+ * (clk-mt6789-bus.c). Set up as this phone's own Android kernel does it (drivers/misc/mediatek/btif/common of
+ * android_kernel_xiaomi_emerald: hal_btif_hw_init, hal_btif_dma_hw_init, hal_dma_send_data, both modes DMA there):
+ * BTIF's thresholds Tx 8 and Rx 1 -- the DMA writes 8 bytes at a time when fewer than the Tx threshold wait, and
+ * the threshold found here (0x5a: 10) would let it write 17 into a FIFO of 16 --, the channel reset (warm, hard if
+ * it does not stop), the ring given, its threshold its size less 7, then on, then BTIF's Tx in DMA mode. The
+ * ring: 8 KB of Android's wifi-reserve-memory ("WiFi DMA", 0xbf000000, 6 MB: outside the kernel's window) just
+ * past the 2 MB the WFDMA's rings use. Receive stays the processor's (as on the Infinix). Should the DMA not move
+ * a frame, BTIF goes back to byte by byte for the rest of the boot and the frame is sent so; boot-arg
+ * connsys_dma=0: byte by byte from the start.
+ */
+#define APDMA_BTIF_TX_PHYS      0x10217b00UL
+#define BTIF_TX_VFF_PHYS        0xbf200000UL
+#define BTIF_TX_VFF_SIZE        8192u
+#define VFF_INT_FLAG            0x00
+#define VFF_INT_EN              0x04
+#define VFF_EN                  0x08
+#define VFF_RST                 0x0c
+#define VFF_STOP                0x10
+#define VFF_FLUSH               0x14
+#define VFF_ADDR                0x1c
+#define VFF_LEN                 0x24
+#define VFF_THRE                0x28
+#define VFF_WPT                 0x2c
+#define VFF_RPT                 0x30
+#define VFF_INT_BUF_SIZE        0x38            /* the bytes the channel holds, read from the ring, not yet in BTIF */
+#define VFF_VALID_SIZE          0x3c
+#define VFF_LEFT_SIZE           0x40
+#define VFF_4G_SUPPORT          0x54
+#define VFF_RING_WRAP           0x10000u
+
+static vm_offset_t btif_dma, btif_vff;
+static uint32_t btif_use_dma = 1;
+static bool btif_dma_held_idle;         /* the channel's "held" count reads 0 when idle: counted in what is not sent */
 
 static vm_offset_t btif;
 static bool stp_full;
@@ -599,10 +644,56 @@ connsys_btif_init(void)
 	btif_wr(BTIF_FIFOCTRL, 0);
 	btif_wr(BTIF_FIFOCTRL, 1u << 2);                        /* ... and Tx */
 	btif_wr(BTIF_FIFOCTRL, 0);
-	btif_wr(BTIF_DMA_EN, 1u << 2);                          /* no DMA, auto-reset */
+	btif_wr(BTIF_TRI_LVL, 8u | 1u << 4);                    /* Tx threshold 8 (16 / 2), Rx 1, no loop-back */
+	(void)PE_parse_boot_argn("connsys_dma", &btif_use_dma, sizeof(btif_use_dma));
+	if (btif_use_dma) {
+		*(volatile uint32_t *)(infra + IFR0_CLR) = 1u << 12;    /* ifrao_apdma_pseudo ungated */
+		*(volatile uint32_t *)(infra + IFR5_CLR) = 1u << 31;    /* ifrao_ap_dma ungated */
+		delay(10);
+		if (btif_dma == 0) {
+			btif_dma = ml_io_map(APDMA_BTIF_TX_PHYS, 0x1000);
+		}
+		if (btif_vff == 0) {
+			btif_vff = ml_io_map(BTIF_TX_VFF_PHYS, BTIF_TX_VFF_SIZE);
+		}
+		/* a warm reset (what is under way finishes, then the channel stops), a hard one if it does not stop */
+		volatile uint32_t *r = (volatile uint32_t *)btif_dma;
+
+		r[VFF_RST / 4] = 1;                             /* warm: what is under way finishes, then it stops */
+		for (unsigned i = 0; i < 10 && (r[VFF_EN / 4] & 1); i++) {
+			delay(100);
+		}
+		if (r[VFF_EN / 4] & 1) {
+			r[VFF_RST / 4] = 2;                     /* hard */
+			r[VFF_RST / 4] = 0;
+			say("connsys: step 5: BTIF's AP DMA did not stop: hard reset\n");
+		}
+		r[VFF_ADDR / 4] = (uint32_t)BTIF_TX_VFF_PHYS;
+		r[VFF_4G_SUPPORT / 4] = 0;                      /* (TX_DMA_VFF_ADDR_H: the address's high bits) */
+		r[VFF_LEN / 4] = BTIF_TX_VFF_SIZE;
+		r[VFF_WPT / 4] = 0;
+		r[VFF_RPT / 4] = 0;
+		r[VFF_THRE / 4] = BTIF_TX_VFF_SIZE - 7;
+		r[VFF_INT_FLAG / 4] = 0;
+		r[VFF_INT_EN / 4] = 0;                          /* polled */
+		r[VFF_EN / 4] = 1;
+		btif_dma_held_idle = r[VFF_INT_BUF_SIZE / 4] == 0;
+		btif_wr(BTIF_DMA_EN, (1u << 2) | (1u << 1));    /* Tx through the DMA, Rx the processor's, auto-reset */
+	} else {
+		btif_wr(BTIF_DMA_EN, 1u << 2);                  /* no DMA, auto-reset */
+	}
 	btif_wr(BTIF_IER, 0);                                   /* no interrupts: polled */
-	say("connsys: step 5: BTIF on: clock gates %#x (bit 31 = BTIF off), LSR %#x\n",
-	    *(volatile uint32_t *)(infra + IFR0_STA), btif_rd(BTIF_LSR));
+	say("connsys: step 5: BTIF on, %s: clock gates %#x (bit 31 = BTIF off), AP DMA's %#x (bit 31 off), LSR %#x, "
+	    "thresholds %#x, DMA_EN %#x\n", btif_use_dma ? "Tx through the AP DMA" : "Tx byte by byte",
+	    *(volatile uint32_t *)(infra + IFR0_STA), *(volatile uint32_t *)(infra + IFR5_STA), btif_rd(BTIF_LSR),
+	    btif_rd(BTIF_TRI_LVL), btif_rd(BTIF_DMA_EN));
+	if (btif_use_dma) {
+		volatile uint32_t *r = (volatile uint32_t *)btif_dma;
+
+		say("connsys: step 5: AP DMA (BTIF Tx): EN %#x, ring %#x of %u bytes, threshold %u, WPT %#x, RPT %#x, left %u, "
+		    "held %u\n", r[VFF_EN / 4], r[VFF_ADDR / 4], r[VFF_LEN / 4], r[VFF_THRE / 4], r[VFF_WPT / 4],
+		    r[VFF_RPT / 4], r[VFF_LEFT_SIZE / 4], r[VFF_INT_BUF_SIZE / 4]);
+	}
 }
 
 static void
@@ -646,6 +737,80 @@ connsys_btif_listen(void)
 static bool btif_woken;
 static unsigned btif_first_wake_ms = 100;      /* the wait after the first wake edge (longer each power-on) */
 
+/*
+ * A frame through the AP DMA (hal_dma_send_data; the Infinix's connsys_btif_dma_write): into the ring at the write
+ * pointer (its bit 16 flips at each wrap), the channel on, the new write pointer given, a flush asked for when fewer
+ * bytes than the DMA's burst of 8 wait (it would hold them otherwise); then until the ring and the channel are empty
+ * (hal_dma_is_tx_complete) and BTIF's transmitter too. Returns how many of the frame's last bytes it did not send.
+ */
+static unsigned
+connsys_btif_dma_send(const uint8_t *bytes, unsigned length)
+{
+	volatile uint32_t *r = (volatile uint32_t *)btif_dma;
+	unsigned at = 0, t, unsent;
+	uint32_t wrap;
+	bool stuck = false;
+
+	for (t = 0; t < 50000 && (r[VFF_FLUSH / 4] & 1); t++) {
+		delay(10);
+	}
+	while (at < length) {
+		unsigned chunk = length - at, left = r[VFF_LEFT_SIZE / 4], wpt = r[VFF_WPT / 4] & 0xffff;
+
+		wrap = r[VFF_WPT / 4] & VFF_RING_WRAP;
+
+		for (t = 0; left == 0 && t < 50000; t++) {
+			delay(10);
+			left = r[VFF_LEFT_SIZE / 4];
+		}
+		if (left == 0) {
+			stuck = true;
+			break;
+		}
+		if (chunk > left) {
+			chunk = left;
+		}
+		for (unsigned i = 0; i < chunk; i++) {
+			*(volatile uint8_t *)(btif_vff + wpt) = bytes[at + i];
+			if (++wpt == BTIF_TX_VFF_SIZE) {
+				wpt = 0;
+				wrap ^= VFF_RING_WRAP;
+			}
+		}
+		at += chunk;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		r[VFF_EN / 4] = 1;
+		r[VFF_WPT / 4] = wpt | wrap;
+		if (r[VFF_VALID_SIZE / 4] != 0 && r[VFF_VALID_SIZE / 4] < 8 && !(r[VFF_FLUSH / 4] & 1)) {
+			r[VFF_FLUSH / 4] = 1;
+		}
+	}
+	for (t = 0; !stuck && t < 50000 && (r[VFF_VALID_SIZE / 4] != 0 || (btif_dma_held_idle && r[VFF_INT_BUF_SIZE / 4] != 0));
+	    t++) {
+		uint32_t valid = r[VFF_VALID_SIZE / 4];
+
+		if (valid != 0 && valid < 8 && !(r[VFF_FLUSH / 4] & 1)) {
+			r[VFF_FLUSH / 4] = 1;
+		}
+		delay(10);
+	}
+	for (t = 0; !stuck && t < 50000 && !(btif_rd(BTIF_LSR) & (1u << 6)); t++) {
+		delay(10);
+	}
+	unsent = r[VFF_VALID_SIZE / 4] + (btif_dma_held_idle ? r[VFF_INT_BUF_SIZE / 4] : 0);
+	if (unsent > at) {
+		unsent = at;
+	}
+	unsent += length - at;
+	if (stuck || unsent != 0) {
+		say("connsys: BTIF's AP DMA did not send it all: %u of %u bytes not sent (given %u; valid %u, held %u, left %u, "
+		    "EN %#x, flush %#x, WPT %#x, RPT %#x, INT_FLAG %#x; LSR %#x)\n", unsent, length, at, r[VFF_VALID_SIZE / 4],
+		    r[VFF_INT_BUF_SIZE / 4], r[VFF_LEFT_SIZE / 4], r[VFF_EN / 4], r[VFF_FLUSH / 4], r[VFF_WPT / 4],
+		    r[VFF_RPT / 4], r[VFF_INT_FLAG / 4], btif_rd(BTIF_LSR));
+	}
+	return unsent;
+}
+
 static void
 connsys_btif_send(const uint8_t *bytes, unsigned length)
 {
@@ -654,6 +819,30 @@ connsys_btif_send(const uint8_t *bytes, unsigned length)
 	btif_wr(BTIF_WAK, btif_rd(BTIF_WAK) | 1u);
 	delay(btif_woken ? 1000 : btif_first_wake_ms * 1000);
 	btif_woken = true;
+	if (btif_use_dma && btif_dma != 0) {
+		unsigned unsent = connsys_btif_dma_send(bytes, length);
+
+		if (unsent == 0) {
+			return;
+		}
+		/* the DMA does not move it: BTIF back to byte by byte for the rest of the boot, and the rest sent so */
+		volatile uint32_t *r = (volatile uint32_t *)btif_dma;
+
+		r[VFF_RST / 4] = 1;
+		for (unsigned i = 0; i < 10 && (r[VFF_EN / 4] & 1); i++) {
+			delay(100);
+		}
+		if (r[VFF_EN / 4] & 1) {
+			r[VFF_RST / 4] = 2;
+			r[VFF_RST / 4] = 0;
+		}
+		btif_wr(BTIF_DMA_EN, 1u << 2);
+		btif_use_dma = 0;
+		say("connsys: BTIF: Tx byte by byte from now on (the AP DMA left %u of %u bytes); the rest of the frame so\n",
+		    unsent, length);
+		bytes += length - unsent;
+		length = unsent;
+	}
 	for (unsigned at = 0; at < length;) {
 		for (unsigned t = 0; t < 1000 && !(btif_rd(BTIF_LSR) & (1u << 6)); t++) {
 			delay(10);
@@ -3031,6 +3220,13 @@ connsys_dump_state(const char *why)
 	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR),
 	    *(volatile uint32_t *)(hif_on + HIF_ON_CPUPCR), btif_rd(BTIF_LSR));
 	/* the AP side of BTIF, all of it but the data register (to set beside a good boot's: connsys_btif_listen) */
+	if (btif_use_dma && btif_dma != 0) {
+		volatile uint32_t *r = (volatile uint32_t *)btif_dma;
+
+		say("connsys: BTIF's AP DMA: EN %#x, INT_FLAG %#x, WPT %#x, RPT %#x, valid %u, held %u, left %u, flush %#x\n",
+		    r[VFF_EN / 4], r[VFF_INT_FLAG / 4], r[VFF_WPT / 4], r[VFF_RPT / 4], r[VFF_VALID_SIZE / 4],
+		    r[VFF_INT_BUF_SIZE / 4], r[VFF_LEFT_SIZE / 4], r[VFF_FLUSH / 4]);
+	}
 	used = (size_t)snprintf(line, sizeof(line), "connsys: BTIF 0x04..0x7c:");
 	for (uint32_t r = 0x04; r <= 0x7c && used < sizeof(line) - 12; r += 4) {
 		used += (size_t)snprintf(line + used, sizeof(line) - used, " %x", btif_rd(r));
