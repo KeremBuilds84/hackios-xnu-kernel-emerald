@@ -615,8 +615,21 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
-	default:
+	default: {
+		/*
+		 * Not known here: its first 8 bytes said (a version and a length, as Apple80211's structures begin), to
+		 * name it. Run of 6 November 20:54: Settings' join began with a set of 383 (4104 bytes), refused, and no
+		 * ASSOCIATE (20) came after it.
+		 */
+		uint8_t head[8] = { 0 };
+
+		if (request->req_len >= sizeof(head) && request->req_data != USER_ADDR_NULL &&
+		    copyin(request->req_data, head, sizeof(head)) == 0) {
+			snprintf(said, said_size, " (it begins %02x %02x %02x %02x %02x %02x %02x %02x)", head[0], head[1], head[2],
+			    head[3], head[4], head[5], head[6], head[7]);
+		}
 		return EOPNOTSUPP;
+	}
 	}
 }
 
@@ -759,9 +772,9 @@ hakios_apple80211_ioctl(u_long command, void *data)
 			if (!is_set) {
 				refused_said[t / 8] |= (uint8_t)(1u << (t % 8));
 			}
-			kept("apple80211: %s %s %u (%s), value %d, %u bytes: %s %d%s\n", who, is_set ? "sets" : "gets", t,
-			    type_name(t), request->req_val, request->req_len, error == 0 ? "answered" : "REFUSED, error", error,
-			    is_set || error == 0 ? "" : " (the first time; not said again)");
+			kept("apple80211: %s %s %u (%s), value %d, %u bytes%s: %s %d%s\n", who, is_set ? "sets" : "gets", t,
+			    type_name(t), request->req_val, request->req_len, is_set && t != 20 ? what : "", error == 0 ? "answered" :
+			    "REFUSED, error", error, is_set || error == 0 ? "" : " (the first time; not said again)");
 		}
 	}
 	note(request, is_set, error);

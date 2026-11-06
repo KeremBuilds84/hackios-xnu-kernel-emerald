@@ -1390,6 +1390,55 @@ static bool wf_scan_loud;                       /* each network said as it is fi
 static bool wf_scan_done_on_ring0;
 static bool wf_rx_other(const uint8_t *frame, uint32_t length, unsigned at);
 
+/*
+ * What protects a network, from its beacon: the RSN element's key managements (802.11-2020 table 9-151: 1 802.1X,
+ * 2 PSK, 5 802.1X-SHA256, 6 PSK-SHA256, 8 SAE, 18 OWE), else WPA's vendor element, else the privacy bit (WEP).
+ */
+static const char *
+wf_security_name(const struct wf_heard *n)
+{
+	const uint8_t *e = n->elements, *end = n->elements + n->elements_length;
+	bool psk = false, sae = false, eap = false, owe = false, wpa1 = false;
+	bool rsn = false;
+
+	for (; e + 2 <= end && e + 2 + e[1] <= end; e += 2 + e[1]) {
+		if (e[0] == 221 && e[1] >= 4 && e[2] == 0x00 && e[3] == 0x50 && e[4] == 0xf2 && e[5] == 1) {
+			wpa1 = true;
+		}
+		if (e[0] == 48 && e[1] >= 8) {
+			const uint8_t *at = e + 2 + 2 + 4, *stop = e + 2 + e[1];
+			unsigned count;
+
+			rsn = true;
+			if (stop - at < 2) {
+				continue;
+			}
+			count = at[0] | at[1] << 8;
+			at += 2 + 4 * count;                    /* past the pairwise ciphers */
+			if (stop - at < 2) {
+				continue;
+			}
+			count = at[0] | at[1] << 8;
+			at += 2;
+			for (; count != 0 && stop - at >= 4; count--, at += 4) {
+				if (at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac) {
+					psk |= at[3] == 2 || at[3] == 6;
+					eap |= at[3] == 1 || at[3] == 5;
+					sae |= at[3] == 8;
+					owe |= at[3] == 18;
+				}
+			}
+		}
+	}
+	if (rsn) {
+		return eap ? "WPA2/WPA3 ENTERPRISE (a user name and a password: not joinable here)" : psk && sae ?
+		    "WPA2/WPA3 (PSK and SAE)" : sae ? "WPA3 ONLY (SAE: not joinable here)" : psk ? "WPA2 (PSK)" : owe ?
+		    "OWE (not joinable here)" : "RSN of another kind";
+	}
+	return wpa1 ? "WPA, the first one (TKIP: not joinable here)" : (n->capability & 0x10) ? "WEP (not joinable here)" :
+	    "open";
+}
+
 static bool
 wf_scan_frame(const uint8_t *frame, uint32_t length)
 {
@@ -1508,10 +1557,10 @@ wf_scan_frame(const uint8_t *frame, uint32_t length)
 			break;
 		}
 	}
-	if (wf_scan_loud) {
-		say("connsys: step 10: HEARD \"%s\" on channel %u, %d dBm (a %s)\n", ssid[0] ? ssid : "(hidden)", channel,
-		    seen->rssi, (header[0] & 0xfc) == 0x80 ? "beacon" : "probe response");
-	}
+	/* each network said once, as it is first heard (the boot's scan or iOS's), with what protects it */
+	say("connsys: %s: HEARD \"%s\" on channel %u, %d dBm (a %s), %s\n", wf_scan_loud ? "step 10" : "a scan for iOS",
+	    ssid[0] ? ssid : "(hidden)", channel, seen->rssi, (header[0] & 0xfc) == 0x80 ? "beacon" : "probe response",
+	    wf_security_name(seen));
 	return false;
 }
 
