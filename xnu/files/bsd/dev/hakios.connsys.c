@@ -380,6 +380,18 @@ write_mask(vm_offset_t address, uint32_t value, uint32_t mask)
  */
 static vm_offset_t connsys_emi;         /* CONNSYS's EMI, mapped in step 3 (Wi-Fi's EMI sections go there, step 8) */
 
+/* FNV-1a over 64 bits: the same bytes, the same number */
+static uint64_t
+connsys_hash(const uint8_t *bytes, uint32_t length)
+{
+	uint64_t h = 0xcbf29ce484222325ULL;
+
+	for (uint32_t i = 0; i < length; i++) {
+		h = (h ^ bytes[i]) * 0x100000001b3ULL;
+	}
+	return h;
+}
+
 static bool
 connsys_firmware_in(vm_offset_t emi)
 {
@@ -417,8 +429,19 @@ connsys_firmware_in(vm_offset_t emi)
 			return false;
 		}
 		memcpy((void *)(emi + offset), file + 48, length);
-		say("connsys: step 4: %s (%.14s, %.4s, HW %#x SW %#x, type %#x): %u bytes at EMI+%#x (CONNSYS's %#x)\n", files[i],
-		    (const char *)file, (const char *)file + 16, hw, sw, type, length, offset, address);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		{
+			/*
+			 * The file's hash and the EMI's after the copy, read back: the same every boot if the file in the small
+			 * image is whole and the copy reached the memory. Bad boots (CONNSYS silent in every power-on of them)
+			 * set beside good ones, to see whether what CONNSYS runs is what the file is.
+			 */
+			uint64_t from = connsys_hash(file + 48, length), to = connsys_hash((const uint8_t *)(emi + offset), length);
+
+			say("connsys: step 4: %s (%.14s, %.4s, HW %#x SW %#x, type %#x): %u bytes at EMI+%#x (CONNSYS's %#x); hash "
+			    "%016llx, in the EMI %016llx%s\n", files[i], (const char *)file, (const char *)file + 16, hw, sw, type, length,
+			    offset, address, from, to, from == to ? "" : ": THE COPY IS NOT THE FILE");
+		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	return true;
