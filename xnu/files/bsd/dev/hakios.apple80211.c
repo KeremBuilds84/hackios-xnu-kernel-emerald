@@ -556,6 +556,9 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	lck_mtx_unlock(&apple80211_lock);
 	error = hakios_sta_ask_join(what);
 out:
+	/* (always said, not counted with the rest: run of 6 November 20:25 had the 800 said by then, and a join unseen) */
+	printf("apple80211: iOS ASKS TO JOIN%s: %s%d\n", said, error == 0 ? "handed to the station, " : "REFUSED here, error ",
+	    error);
 	if (asked != NULL) {
 		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
 		kfree_data(asked, sizeof(*asked));

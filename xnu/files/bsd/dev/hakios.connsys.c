@@ -2606,6 +2606,9 @@ wf_sta_join(const struct hakios_sta_join *what)
 {
 	int error;
 
+	say("connsys: join: asked (a name of %u bytes, %s, a %s)%s\n", what->ssid_length, what->security ==
+	    HAKIOS_STA_OPEN ? "open" : "WPA2", what->passphrase_length != 0 ? "passphrase" : "key or none", wf_on ? "" :
+	    ": NOT TAKEN, the radio is off");
 	if (!wf_on) {
 		return ENETDOWN;
 	}
