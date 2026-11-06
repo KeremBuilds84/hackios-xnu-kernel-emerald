@@ -228,6 +228,7 @@ connsys_supplies_on(void)
 }
 
 static bool connsys_powered;
+#define CONNSYS_POWER_ONS       6       /* (connsys_thread: tries before Wi-Fi is given up for a run) */
 static void connsys_power_off(void);                    /* the power-on was begun: there is something to turn off */
 
 static bool
@@ -3125,7 +3126,9 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 	/*
 	 * About one boot in two the firmware stops answering in step 5 or 6 (its PC fixed at 0x21f66; runs of 31
 	 * October 12:28 and 16:50), and a CPU reset alone does not bring it back (02:40). What Android does when its WMT
-	 * channel fails is the whole power-off and -on: done here, up to three times in all.
+	 * channel fails is the whole power-off and -on: done here, up to CONNSYS_POWER_ONS times in all. Runs of 6
+	 * November: of four boots, one came up at the first power-on, one at the second, one at the first again, and one
+	 * failed all three -- each power-on a draw of its own, so more of them (each costs about 8 s when it fails).
 	 */
 	for (unsigned attempt = 1; ; attempt++) {
 		bool started = connsys_start_cpu(spm, steps);
@@ -3133,11 +3136,12 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		if (!started || steps < 5 || connsys_wmt(steps)) {
 			break;
 		}
-		if (attempt == 3) {
-			say("connsys: THE FIRMWARE DID NOT ANSWER IN 3 POWER-ONS: Wi-Fi is not there in this run\n");
+		if (attempt == CONNSYS_POWER_ONS) {
+			say("connsys: THE FIRMWARE DID NOT ANSWER IN %u POWER-ONS: Wi-Fi is not there in this run\n",
+			    CONNSYS_POWER_ONS);
 			break;
 		}
-		say("connsys: POWER-ON %u OF 3 FAILED: CONNSYS turned off and on again\n", attempt);
+		say("connsys: POWER-ON %u OF %u FAILED: CONNSYS turned off and on again\n", attempt, CONNSYS_POWER_ONS);
 		connsys_power_off();
 		delay(500000);
 		btif_woken = false;
