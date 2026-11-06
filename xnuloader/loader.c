@@ -1163,12 +1163,49 @@ compose_live_log(const struct kernel_live *live, uint64_t slide)
 	n += take; \
 } while (0)
 	PUT(sep, sizeof(sep) - 1);
-	if (!wrapped || ring_at >= live->log_ring) {
-		PUT(log, len <= live->log_head + live->log_ring ? len : live->log_head + live->log_ring);
-	} else {
-		PUT(log, live->log_head);
-		PUT(log + live->log_head + ring_at, live->log_ring - ring_at);
-		PUT(log + live->log_head, ring_at);
+	/*
+	 * Too long for the buffer, what goes is the oldest of the ring, not its newest: until 6 November the copy
+	 * stopped where the buffer did (1343535 bytes every time), and the end of a long run -- the join asked for
+	 * after many minutes -- was never in it.
+	 */
+	{
+		const char *seg[3];
+		uint64_t size[3], total, skip;
+		unsigned count = 0;
+		static const char cut[] = "\n== (the oldest of the kernel's log left out: too long) ==\n";
+
+		if (!wrapped || ring_at >= live->log_ring) {
+			uint64_t all = len <= live->log_head + live->log_ring ? len : live->log_head + live->log_ring;
+			uint64_t head = all < live->log_head ? all : live->log_head;
+
+			seg[count] = log;
+			size[count++] = head;
+			seg[count] = log + head;
+			size[count++] = all - head;
+		} else {
+			seg[count] = log;
+			size[count++] = live->log_head;
+			seg[count] = log + live->log_head + ring_at;
+			size[count++] = live->log_ring - ring_at;
+			seg[count] = log + live->log_head;
+			size[count++] = ring_at;
+		}
+		PUT(seg[0], size[0]);                   /* the head: the boot's start, kept */
+		total = 0;
+		for (unsigned i = 1; i < count; i++) {
+			total += size[i];
+		}
+		skip = 0;
+		if (n + total > room) {
+			PUT(cut, sizeof(cut) - 1);
+			skip = n + total > room ? n + total - room : 0;
+		}
+		for (unsigned i = 1; i < count; i++) {
+			uint64_t s0 = skip < size[i] ? skip : size[i];
+
+			skip -= s0;
+			PUT(seg[i] + s0, size[i] - s0);
+		}
 	}
 #undef PUT
 	staged_len = n;
