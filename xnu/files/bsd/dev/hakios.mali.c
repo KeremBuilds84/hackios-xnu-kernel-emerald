@@ -391,11 +391,13 @@ to_memory(const void *start, vm_size_t size)
  * tables with 4 KB pages, as Linux's panfrost and kbase give this GPU (AS_TRANSCFG mode 6), four levels for 48
  * bits of address -- indexed by bits 47..39, 38..30, 29..21, 20..12. A table is 4 KB of one of the kernel's
  * pages (mali_table). A page's entry: its address, the access flag, inner shareable, read and write (AP 01),
- * attribute 0, the low bits 11. The walker reads the tables uncached (AS_TRANSCFG_VALUE), so an entry written
- * and pushed out of this processor's cache is what the next walk finds -- and a buffer newly entered needs no
- * command to the MMU, an empty entry being one no TLB keeps (the Infinix's mali_fastmap: an UPDATE a buffer had
- * cost 2.4 ms there). Taking one out does need one (hakios_mali_unmap). With mali_lock held, or before anyone
- * else runs.
+ * attribute 0, the low bits 11. The walker reads the tables uncached (AS_TRANSCFG_VALUE), and an entry is
+ * pushed out of this processor's cache as it is written. That is not all a new entry needs here: what the MMU
+ * has read of the tables, it keeps -- on 7 November every job of a program's faulted, translation faults at
+ * levels 2 and 3 (0xc2, 0xc3) on pages whose entries were there, while the test page entered before the first
+ * walk went through. The Infinix's mali_fastmap (no command for a buffer entered, its G52 taking that) is not
+ * this G57's: after entries change the MMU is told, as Linux's panfrost does after every map and unmap
+ * (as0_flush). With mali_lock held, or before anyone else runs.
  */
 static uint64_t *pt_top;
 static uint64_t pt_top_phys;
@@ -459,6 +461,73 @@ map_page(uint64_t gpu, uint64_t phys)
 	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
 	to_memory(entry, sizeof(*entry));
 	return true;
+}
+
+#define AS_LOCKADDR_LO          0x10
+#define AS_LOCKADDR_HI          0x14
+#define AS_COMMAND_LOCK         2
+#define AS_COMMAND_FLUSH_PT     4
+
+/* address space 0 takes a command: its active bit clear (Linux panfrost's wait_ready) */
+static bool
+as0_ready(void)
+{
+	return mali_wait(mali_regs, AS_BASE(0) + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000);
+}
+
+/*
+ * What the MMU keeps of the tables -- its TLBs and the tables' lines in the GPU's caches -- dropped for GPU
+ * addresses [gpu, gpu + size): the region locked, then flushed (FLUSH_PT), which unlocks it, each command given
+ * once the one before is done -- Linux panfrost's mmu_hw_do_operation and lock_region: the region a naturally
+ * aligned power of two of at least 32 KB, given as its start and its log2 less one. Boot-arg mali_flush=all: the
+ * whole address space every time (what panfrost does before an address space is set up).
+ */
+static uint32_t mali_flush_all;
+
+static bool
+as0_flush(uint64_t gpu, uint64_t size)
+{
+	vm_offset_t as = mali_regs + AS_BASE(0);
+	uint64_t region, differ, base;
+	unsigned log2;                          /* the locked region's size as a power of two, kbase's lock_region */
+
+	if (size == 0) {
+		return true;
+	}
+	if (mali_flush_all) {
+		gpu = 0;
+		size = ~0ull;
+	}
+	/*
+	 * The smallest naturally aligned power-of-two block that holds [gpu, gpu + size): its log2 is one past the
+	 * highest bit in which the first byte and the last differ, floored at kbase's 32 KB (fifteen). The base is
+	 * then masked down to that size -- the TRM wants LOCKADDR aligned to the region, not merely to its half --
+	 * and AS_LOCKADDR[5:0] carries the log2 less one. A difference up in bit 63 (the whole space, what unmap of
+	 * a boundless range or mali_flush=all asks) is field 0x3f over base 0, kept clear of a 1 << 64.
+	 */
+	differ = gpu ^ (gpu + size - 1);
+	log2 = differ == 0 ? 0 : 64 - (unsigned)__builtin_clzll(differ);        /* Linux's fls64 */
+	if (log2 < 15) {
+		log2 = 15;
+	}
+	if (log2 >= 64) {
+		base = 0;
+		log2 = 64;
+	} else {
+		base = gpu & ~((1ull << log2) - 1);
+	}
+	region = base | (log2 - 1);
+	if (!as0_ready()) {
+		return false;
+	}
+	wr(as + AS_LOCKADDR_LO, (uint32_t)region);
+	wr(as + AS_LOCKADDR_HI, (uint32_t)(region >> 32));
+	wr(as + AS_COMMAND, AS_COMMAND_LOCK);
+	if (!as0_ready()) {
+		return false;
+	}
+	wr(as + AS_COMMAND, AS_COMMAND_FLUSH_PT);
+	return as0_ready();
 }
 
 /* address space 0 on the tables, as panthor programs one: TRANSTAB, MEMATTR, TRANSCFG, UPDATE, waited for */
@@ -711,7 +780,11 @@ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
 static int mali_wait_event;
 static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
 
-/* until (register & mask) == want, without keeping a core busy: a moment of polling, then naps of 200 us */
+/*
+ * Until (register & mask) == want, without keeping a core busy: a moment of polling, then naps of 200 us. A fault
+ * of address space 0 (MMU_IRQ_RAWSTAT bit 0) ends the wait at once: the job stays active and stalled on it, and
+ * waiting the second out only delayed the reset (7 November: four faulted jobs, four seconds).
+ */
 static bool
 wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 {
@@ -721,6 +794,9 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 		if ((rd(mali_regs + at) & mask) == want) {
 			return true;
 		}
+		if (rd(mali_regs + MMU_IRQ_RAWSTAT) & 1) {
+			return false;
+		}
 		delay(10);
 	}
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
@@ -729,6 +805,9 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 
 		if ((rd(mali_regs + at) & mask) == want) {
 			return true;
+		}
+		if (rd(mali_regs + MMU_IRQ_RAWSTAT) & 1) {
+			return false;
 		}
 		clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
 		lck_mtx_lock(&mali_wait_lock);
@@ -934,6 +1013,19 @@ hakios_mali_map(uint64_t gpu, uint64_t phys)
 	return done;
 }
 
+/* a buffer's entries are all in: the MMU told (as0_flush) */
+void hakios_mali_mapped(uint64_t gpu, uint64_t size);
+void
+hakios_mali_mapped(uint64_t gpu, uint64_t size)
+{
+	lck_mtx_lock(&mali_lock);
+	if (!as0_flush(gpu, size)) {
+		say("mali: the MMU did not take the flush for %#llx..%#llx (status %#x)\n", gpu, gpu + size,
+		    rd(mali_regs + AS_BASE(0) + AS_STATUS));
+	}
+	lck_mtx_unlock(&mali_lock);
+}
+
 /* the entries of a buffer taken out, and the MMU told (its TLB may hold them) */
 void hakios_mali_unmap(uint64_t gpu, uint64_t size);
 void
@@ -953,12 +1045,8 @@ hakios_mali_unmap(uint64_t gpu, uint64_t size)
 			to_memory(entry, sizeof(*entry));
 		}
 	}
+	(void)as0_flush(gpu, size);
 	lck_mtx_unlock(&mali_lock);
-	lck_mtx_lock(&mali_job_lock);
-	lck_mtx_lock(&mali_lock);
-	(void)as0_update();
-	lck_mtx_unlock(&mali_lock);
-	lck_mtx_unlock(&mali_job_lock);
 }
 
 /* with mali_lock held: the entries of each level for GPU address `gpu`, as far as there are tables */
@@ -1356,6 +1444,7 @@ hakios_mali_init(void)
 	if (!PE_parse_boot_argn("mali", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
+	(void)PE_parse_boot_argn("mali_flush", &mali_flush_all, sizeof(mali_flush_all));
 	if (kernel_thread_start(mali_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

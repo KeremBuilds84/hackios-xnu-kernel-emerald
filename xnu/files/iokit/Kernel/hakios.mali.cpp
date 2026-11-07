@@ -43,6 +43,7 @@ bool hakios_mali_ready(void);
 bool hakios_mali_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_mali_address(uint64_t size, bool executable);
 bool hakios_mali_map(uint64_t gpu, uint64_t phys);
+void hakios_mali_mapped(uint64_t gpu, uint64_t size);
 void hakios_mali_unmap(uint64_t gpu, uint64_t size);
 void hakios_mali_to_memory(const void * start, uint64_t size);
 void hakios_mali_say(const char * format, ...) __printflike(1, 2);
@@ -310,6 +311,9 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 		hakios_mali_say("HakiosMali: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
 	}
+	/* every page is in the tables now: the MMU told, or its first walk of this buffer faults (the G57 keeps
+	 * what it has read, unlike the Infinix G52's fastmap) */
+	hakios_mali_mapped(b->address, size);
 	if (gMaliBuffers < 32) {
 		gMaliMade[gMaliBuffers] = (struct mali_made) { b->address, size, (uint32_t) size, 0 };
 	}
