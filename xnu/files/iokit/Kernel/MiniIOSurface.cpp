@@ -1738,13 +1738,22 @@ IOSurfaceRootUserClient::trapDecrementUseCount(void * p1, void * p2, void * p3, 
 /*
  * Lock and unlock do not exclude anybody: the memory is shared and always mapped.
  * What matters is the seed, which tells readers that the pixels may have changed.
+ *
+ * And, for a surface a Mali has drawn into (emerald's G57, hakios.mali.cpp), that the GPU is done with it and this
+ * processor's cache holds nothing of it from before -- as on an iPhone, a lock is where the processor waits for
+ * the drawing it is about to read (the Infinix's port, 26 October there). The Adreno's surfaces are as they were.
  */
 IOReturn
 IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut)
 {
 	struct minisurf_client_ref * ref;
 	uint32_t seed = 0;
+	MiniIOSurface * drawn = MiniIOSurfaceCopy(sid);
 
+	if (drawn != NULL) {
+		(void)MiniIOSurfaceMaliDrawn(drawn, 500);
+		MiniIOSurfaceDrop(drawn);
+	}
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
 	if (ref != NULL) {

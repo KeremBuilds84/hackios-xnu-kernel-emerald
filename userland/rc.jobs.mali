@@ -1,0 +1,8 @@
+# Commands run by the launchd job com.hakios.demo (see com.hakios.demo.plist).
+# The Mali (emerald's G57; the kernel's boot-arg mali=9): first a job through the kernel's service HakiosMali
+# with no Mesa (src/mali_test.c), then -- in an image with Mesa's panfrost (build.sh GL=test or GL=1 with
+# DRIVERS=softpipe,panfrost) -- a triangle drawn by it, once the lock screen is up and has stopped drawing over
+# the panel (src/gl_test.c). Both say how it went in the kernel's minute line for the Mali ("mali: step 9:").
+/redwood/bin/mali_test
+/redwood/bin/rwtouch wait 14
+/redwood/bin/gl_test 8

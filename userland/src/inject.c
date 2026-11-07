@@ -1058,6 +1058,10 @@ opengl_es(void)
 	}
 	if (wanted < 0) {
 		gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+		if (gpu == 0) {
+			/* a Mali, kept by the kernel with boot-arg mali=9 (emerald's; iokit/Kernel/hakios.mali.cpp) */
+			gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));
+		}
 		wanted = gpu != 0;
 		if (gpu != 0) {
 			IOObjectRelease(gpu);

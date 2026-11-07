@@ -214,6 +214,8 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	return false;
 }
 
+static bool maliSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);    /* hakios.mali.cpp, below */
+
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
@@ -225,7 +227,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
 		IOLockUnlock(gGPULock);
 	}
-	return done;
+	return done && maliSurfaceDrawn(surface, milliseconds);
 }
 
 /*
@@ -1190,3 +1192,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 	return ret;
 }
+
+/*
+ * The Mali's service (emerald's G57) is built as part of this file: iokit/conf/files is xnu/hakios.patch's, and a
+ * working tree made before does not take a new line of it again (see the top of hakios.mali.cpp).
+ */
+#include "hakios.mali.cpp"

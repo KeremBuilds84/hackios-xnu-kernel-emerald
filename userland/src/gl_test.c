@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* GL/osmesa.h and GLES2/gl2.h of Mesa, as far as they are used here */
@@ -348,8 +349,22 @@ main(int argc, char **argv)
 	    glGetError(), PIXEL(2, 2), PIXEL(width / 2, height / 2), PIXEL(width * 15 / 100, height * 22 / 100),
 	    PIXEL(width * 85 / 100, height * 22 / 100), PIXEL(width / 2, height * 80 / 100), coloured,
 	    (unsigned)(width * height), (unsigned)((uint64_t)coloured * 100 / (uint64_t)(width * height)));
+	{
+		/* for the kernel too, which says it in the Mali's minute line (kern.hakios.mali_gl; bsd/dev/hakios.mali.c) */
+		const char *renderer = (const char *)glGetString(GL_RENDERER);
+		uint32_t said = (renderer != NULL && strstr(renderer, "Mali") != NULL ? 1000 : 2000) +
+		    (uint32_t)((uint64_t)coloured * 100 / (uint64_t)(width * height));
+		const uint8_t *m = drawn + ((size_t)(height / 2) * (size_t)width + (size_t)(width / 2)) * 4;
+		uint32_t middle = m[0] | ((uint32_t)m[1] << 8) | ((uint32_t)m[2] << 16) | ((uint32_t)m[3] << 24);
+
+		sysctlbyname("kern.hakios.mali_gl", NULL, NULL, &said, sizeof(said));
+		sysctlbyname("kern.hakios.mali_gl_middle", NULL, NULL, &middle, sizeof(middle));
+	}
 
 	service = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+	if (service == 0) {
+		service = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));  /* a Mali (emerald's) */
+	}
 	if (service == 0 || IOServiceOpen(service, mach_task_self(), 0, &connection) != 0) {
 		printf("gl_test: no GPU service in this kernel to put the picture on the panel with\n");
 		return 0;

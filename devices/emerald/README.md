@@ -138,9 +138,15 @@ Run `xnu-deps/setup.sh`, `xnu-build.sh` and `devices/emerald/build.sh` with `LC_
   PWR_STATUS 0x1000616c and MFG0..3_PWR_CON 0x10006308.., CLK_CFG_4, MFGPLL, then -- only if MFG0/MFG1
   are on and BG3D (0x13fbf000 bit 0) runs -- GPU_ID and the present masks. Next (writes): the power-on
   of emerald's own gpufreq driver (drivers/gpu/mediatek/gpufreq/v2/gpufreq_mt6789.c: mfg0..3_control,
-  clock_control, external_cg_control), then the Mali's L2/shader power-up, MMU, a first job. The
-  user-space half is oosexgang/hakios-metal: its command queue/buffer and metallib layers carry over,
-  its PM4 packets and msm DRM requests (Adreno) become Mali job chains and panfrost-style requests.
+  clock_control, external_cg_control), then the Mali's L2/shader power-up, MMU, a first job. Since
+  2026-11-07 `mali=9` keeps it up for programs, as the Infinix's port (Mali-G52) does: the service HakiosMali
+  (iokit/Kernel/hakios.mali.cpp, Linux panfrost's requests), Mesa's panfrost for Valhall v9 behind it
+  (`GL=test DRIVERS=softpipe,panfrost`, tools/mesa/panfrost-darwin.patch, tools/mesa/hakios-drm), and
+  `RC_JOBS=rc.jobs.mali` to run bin/mali_test (a job, no Mesa) and bin/gl_test (a triangle by panfrost). After
+  each reset the G57's quirks as kbase sets them (emerald's mali-r25p0): SHADER_CONFIG VAR_ALGORITHM,
+  L2_MMU_CONFIG limits cleared, JM_CONFIG IDVS group size 15, COHERENCY_ENABLE 31; memory attribute 0x88.
+  The kernel's minute line "mali: step 9:" says what the tests found. Then CoreAnimation by OpenGL ES on it
+  (`GL=1`), then the Metal driver.
 - Wi-Fi/Bluetooth: CONNSYS soc2_2 (CONNAC 1.x) + MT6631 A-die; firmware t-neptune-sp-soc2_2-...-20240716
   (`devices/emerald/pull-firmware.sh` puts the phone's /vendor/firmware in fw-emerald/: soc2_2_ram_mcu/wifi/bt
   _1d_1/_1e_1_hdr.bin, WIFI_RAM_CODE_soc2_2_1d_1/1e_1.bin, WMT_SOC.cfg, wifi.cfg; root needed). Android:

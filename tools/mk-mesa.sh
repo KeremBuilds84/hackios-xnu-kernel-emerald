@@ -11,6 +11,11 @@
 #                        tools/mesa/hakios-drm, which stands in for libdrm (tools/mesa/freedreno-darwin.patch
 #                        makes Mesa build it where there is no DRM). The library takes the GPU when the
 #                        kernel has one and the environment does not say OSMESA_SOFTWARE=1.
+#   DRIVERS="softpipe,panfrost"
+#                        ... for a Mali instead (emerald's G57, Valhall v9, the only one built:
+#                        tools/mesa/panfrost-darwin.patch): panfrost, through the same stand-in, to the
+#                        kernel's service HakiosMali (iokit/Kernel/hakios.mali.cpp, boot-arg mali=9).
+#                        The drivers are part of what out/built-from says this was built from.
 #
 # What comes out, in xnu-deps/build/mesa/out:
 #   libOSMesa.8.dylib    everything in one library (install name /redwood/lib/libOSMesa.8.dylib): the
@@ -120,6 +125,6 @@ install_name_tool -id /redwood/lib/libOSMesa.8.dylib out/libOSMesa.8.dylib
 nm -gU out/libOSMesa.8.dylib | awk '$3 ~ /^_gl/ { print substr($3, 2) }' > out/exported-gl.txt
 cp mesa-$VERSION/src/mapi/glapi/registry/gl.xml out/gl.xml
 # (userland/build.sh comes here again when this no longer matches)
-cat "$ROOT"/tools/mesa/*.patch "$ROOT"/tools/mesa/hakios-drm/* | sha256sum > out/built-from
+{ cat "$ROOT"/tools/mesa/*.patch "$ROOT"/tools/mesa/hakios-drm/*; echo "$DRIVERS"; } | sha256sum > out/built-from
 echo "mk-mesa.sh: Mesa $VERSION ($DRIVERS): $B/out/libOSMesa.8.dylib, $(stat -c %s out/libOSMesa.8.dylib) bytes," \
 	"$(wc -l < out/exported-gl.txt) gl* functions"

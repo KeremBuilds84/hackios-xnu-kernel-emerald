@@ -16,13 +16,20 @@
  *   5  reads   GPU_ID, the features and the present cores (2026-10-28: 0x90930010, a Mali-G57, arch 9.0;
  *              shaders 0x5, L2 1, tiler 1, 8 address spaces, 3 job slots)
  *   6  writes  the Mali's own: soft reset, interrupts masked (polled), L2, shader cores, tiler on
- *   7  writes  address space 0 of its MMU: AArch64 4K tables of ours mapping one test page, uncached
+ *   7  writes  address space 0 of its MMU: AArch64 4K tables of ours (four levels, 48-bit addresses), the
+ *              test page and a job's page entered as every buffer will be -- write-back in the GPU's own
+ *              caches (attribute 0x88, kbase's default), inner shareable -- the walker's reads uncached
+ *   8  writes  the first jobs: every WRITE_VALUE type, each writing a word into the test page through the MMU
+ *   9  keeps   the GPU up for programs: the service HakiosMali (iokit/Kernel/hakios.mali.cpp), which takes
+ *              Linux panfrost's requests from Mesa's panfrost (tools/mesa/hakios-drm): buffers entered into
+ *              these tables, job chains queued and run one at a time, polled, a failed one followed by a
+ *              reset. As the Infinix's port does it for its Mali-G52 (its bsd/dev/redwood_mali.c), and after
+ *              every reset what kbase -- emerald's own driver, mali-r25p0 -- sets for a G57 (r0p1):
+ *              SHADER_CONFIG's VAR_ALGORITHM (issue TTRX_2968_TTRX_3162), L2_MMU_CONFIG's external read and
+ *              write limits cleared, JM_CONFIG's IDVS group size 15, COHERENCY_ENABLE 31 (none).
  *
- *   8  writes  the first job: a WRITE_VALUE job writing a word into the test page through the MMU
- *
- * Then: a compute job with a shader (the hakios-metal side's first step on this GPU).
- * After that, the user-space side: hakios-metal's GPU-independent layers (command queue and buffers,
- * metallib) over a Mali backend in place of its Adreno PM4 one.
+ * Then: CoreAnimation through OpenGL ES on this GPU (userland GL=1 DRIVERS=softpipe,panfrost), and after it
+ * the Metal driver.
  *
  * Addresses: emerald's kernel, drivers/gpu/mediatek/gpufreq/v2/gpufreq_mt6789.c and
  * include/gpufreq_mt6789.h (SPM PWR_STATUS 0x16c/0x170, MFG0..3_PWR_CON 0x308..0x314), clk-mt6789.c
@@ -33,10 +40,13 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <libkern/OSAtomic.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
+#include <kern/locks.h>
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -44,6 +54,9 @@ extern void loader_log_putc(char c);
 extern bool hakios_mtk_pmic_read(uint32_t address, uint16_t *value);
 extern kern_return_t thread_terminate(thread_t thread);
 extern uint64_t kvtophys(vm_offset_t va);
+extern vm_offset_t phystokv(uint64_t pa);
+extern void HakiosMaliStart(void);                              /* iokit/Kernel/hakios.mali.cpp */
+extern uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;     /* ... its counts */
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -51,7 +64,7 @@ static int say(const char *format, ...) __printflike(1, 2);
 static int
 say(const char *format, ...)
 {
-	char line[300];
+	char line[512];
 	va_list list;
 
 	va_start(list, format);
@@ -61,6 +74,20 @@ say(const char *format, ...)
 		loader_log_putc(*c);
 	}
 	return printf("%s", line);
+}
+
+/* the same for iokit/Kernel/hakios.mali.cpp, the service's half */
+void hakios_mali_say(const char *format, ...) __printflike(1, 2);
+void
+hakios_mali_say(const char *format, ...)
+{
+	char line[512];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	(void)say("%s", line);
 }
 
 static inline uint32_t
@@ -111,6 +138,14 @@ rd(vm_offset_t address)
 #define GPU_CMD_SOFT_RESET      0x01
 #define GPU_IRQ_RESET_COMPLETED (1u << 8)
 #define TILER_READY_LO          0x150
+#define COHERENCY_ENABLE        0x304
+#define COHERENCY_NONE          31
+#define JM_CONFIG               0xf00
+#define SHADER_CONFIG           0xf04
+#define L2_MMU_CONFIG           0xf0c
+#define SC_VAR_ALGORITHM        (1u << 29)
+#define JM_IDVS_GROUP_SIZE      (0xfu << 16)    /* kbase's default (IDVS_GROUP_SIZE_SHIFT 16) */
+#define L2_MMU_LIMITS           ((0x3fu << 7) | (0x1fu << 13))  /* external reads [12:7], writes [17:13] */
 #define SHADER_PWRON_LO         0x180
 #define TILER_PWRON_LO          0x190
 #define L2_PWRON_LO             0x1a0
@@ -133,12 +168,19 @@ rd(vm_offset_t address)
 #define AS_STATUS_ACTIVE        1
 /* AArch64 4K tables, 48-bit addresses, the walker's reads uncached: this SoC's GPU is not I/O-coherent */
 #define AS_TRANSCFG_VALUE       (6u | ((55u - 48u) << 6) | (1u << 24) | (1u << 30))
-/* every attribute index: inner and outer non-cacheable, no allocation (panthor's mair_to_memattr, non-coherent) */
-#define AS_MEMATTR_NC           0x4c
-#define PTE_VALID_TABLE         3ull            /* a table, or at level 3 a page */
+/*
+ * Every attribute index 0x88: "implementation defined" write-back in the GPU's own caches, which is kbase's
+ * attribute 0 (AS_MEMATTR_INDEX_DEFAULT) and the one every entry here names; the job's flushes at its start
+ * and end (JS_CONFIG_VALUE) take what the GPU wrote out to memory. Until 7 November every index was 0x4c,
+ * inner and outer non-cacheable, and there WRITE_VALUE's types 3 and 6 ended "done" having written nothing.
+ */
+#define AS_MEMATTR_VALUE        0x88888888u
+#define PTE_TABLE               3ull            /* a table, or at level 3 a page */
+#define PTE_PAGE                3ull
 #define PTE_AF                  (1ull << 10)
-#define PTE_AP_UNPRIV           (1ull << 6)
-#define PTE_SH_OUTER            (2ull << 8)
+#define PTE_AP_RW               (1ull << 6)     /* AP 01: read and write */
+#define PTE_SH_INNER            (3ull << 8)
+#define PTE_ADDRESS             0x0000fffffffff000ull
 #define TEST_VA                 0x1000000ull    /* step 7: one page there ("MALI" words, step 8's target) */
 #define JOB_VA                  (TEST_VA + 0x1000)      /* ... and step 8's job descriptor in the next */
 
@@ -290,7 +332,14 @@ mali_power_cores(vm_offset_t mali)
 	wr(mali + JOB_IRQ_CLEAR, 0xffffffff);
 	wr(mali + MMU_IRQ_MASK, 0);
 	wr(mali + MMU_IRQ_CLEAR, 0xffffffff);
-	say("mali: soft reset done, interrupts masked; powering L2 %#x\n", l2);
+	/* kbase_pm_hw_issues_apply() for this G57, then its coherency mode: after every reset, before any core is on */
+	wr(mali + SHADER_CONFIG, rd(mali + SHADER_CONFIG) | SC_VAR_ALGORITHM);
+	wr(mali + L2_MMU_CONFIG, rd(mali + L2_MMU_CONFIG) & ~L2_MMU_LIMITS);
+	wr(mali + JM_CONFIG, rd(mali + JM_CONFIG) | JM_IDVS_GROUP_SIZE);
+	wr(mali + COHERENCY_ENABLE, COHERENCY_NONE);
+	say("mali: soft reset done, interrupts masked; SHADER_CONFIG %#x, L2_MMU_CONFIG %#x, JM_CONFIG %#x, coherency %u; "
+	    "powering L2 %#x\n", rd(mali + SHADER_CONFIG), rd(mali + L2_MMU_CONFIG), rd(mali + JM_CONFIG),
+	    rd(mali + COHERENCY_ENABLE), l2);
 	wr(mali + L2_PWRON_LO, l2);
 	if (!mali_wait(mali, L2_READY_LO, l2, l2, 100000)) {
 		say("mali: L2 not ready (%#x of %#x): stopping\n", rd(mali + L2_READY_LO), l2);
@@ -338,49 +387,126 @@ to_memory(const void *start, vm_size_t size)
 }
 
 /*
- * Step 7: address space 0 of the Mali's MMU with tables of ours: four levels (AArch64, 4K) mapping one page
- * at TEST_VA, uncached, read and write. The tables and the page go out of this processor's cache first.
- * Programmed as panthor does: TRANSTAB, MEMATTR, TRANSCFG, then the UPDATE command, waited for in AS_STATUS.
- * What a job sees through it is step 8's to find out; here: the MMU takes it, and no fault is raised.
+ * The GPU's own tables, for step 7's test page and for every buffer of step 9: ordinary AArch64 stage-1
+ * tables with 4 KB pages, as Linux's panfrost and kbase give this GPU (AS_TRANSCFG mode 6), four levels for 48
+ * bits of address -- indexed by bits 47..39, 38..30, 29..21, 20..12. A table is 4 KB of one of the kernel's
+ * pages (mali_table). A page's entry: its address, the access flag, inner shareable, read and write (AP 01),
+ * attribute 0, the low bits 11. The walker reads the tables uncached (AS_TRANSCFG_VALUE), so an entry written
+ * and pushed out of this processor's cache is what the next walk finds -- and a buffer newly entered needs no
+ * command to the MMU, an empty entry being one no TLB keeps (the Infinix's mali_fastmap: an UPDATE a buffer had
+ * cost 2.4 ms there). Taking one out does need one (hakios_mali_unmap). With mali_lock held, or before anyone
+ * else runs.
+ */
+static uint64_t *pt_top;
+static uint64_t pt_top_phys;
+static vm_offset_t mali_regs;                   /* the Mali's registers, once step 7 has them */
+
+static uint64_t *
+pt_new(uint64_t *phys)
+{
+	uint64_t *table = mali_table();
+
+	if (table == NULL) {
+		return NULL;
+	}
+	to_memory(table, 4096);                 /* its zeroes in memory, where the walk reads them */
+	*phys = kvtophys((vm_offset_t)table);
+	return table;
+}
+
+/* the table below `entry`, made if there is none yet (when `make`) */
+static uint64_t *
+pt_below(uint64_t *entry, bool make)
+{
+	uint64_t phys;
+	uint64_t *table;
+
+	if (*entry & 1) {
+		return (uint64_t *)phystokv(*entry & PTE_ADDRESS);
+	}
+	if (!make || (table = pt_new(&phys)) == NULL) {
+		return NULL;
+	}
+	*entry = phys | PTE_TABLE;
+	to_memory(entry, sizeof(*entry));
+	return table;
+}
+
+/* the last level's entry for GPU address `gpu`; NULL where there is no table (or no memory for one) */
+static uint64_t *
+pt_entry(uint64_t gpu, bool make)
+{
+	uint64_t *table;
+
+	if (pt_top == NULL && (!make || (pt_top = pt_new(&pt_top_phys)) == NULL)) {
+		return NULL;
+	}
+	table = pt_top;
+	for (unsigned shift = 39; shift > 12 && table != NULL; shift -= 9) {
+		table = pt_below(&table[(gpu >> shift) & 511], make);
+	}
+	return table == NULL ? NULL : &table[(gpu >> 12) & 511];
+}
+
+static bool
+map_page(uint64_t gpu, uint64_t phys)
+{
+	uint64_t *entry = pt_entry(gpu, true);
+
+	if (entry == NULL) {
+		return false;
+	}
+	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
+	to_memory(entry, sizeof(*entry));
+	return true;
+}
+
+/* address space 0 on the tables, as panthor programs one: TRANSTAB, MEMATTR, TRANSCFG, UPDATE, waited for */
+static bool
+as0_update(void)
+{
+	vm_offset_t as = mali_regs + AS_BASE(0);
+
+	wr(as + AS_TRANSTAB_LO, (uint32_t)pt_top_phys);
+	wr(as + AS_TRANSTAB_HI, (uint32_t)(pt_top_phys >> 32));
+	wr(as + AS_MEMATTR_LO, AS_MEMATTR_VALUE);
+	wr(as + AS_MEMATTR_HI, AS_MEMATTR_VALUE);
+	wr(as + AS_TRANSCFG_LO, AS_TRANSCFG_VALUE);
+	wr(as + AS_TRANSCFG_HI, 0);
+	wr(as + AS_COMMAND, AS_COMMAND_UPDATE);
+	return mali_wait(mali_regs, AS_BASE(0) + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000);
+}
+
+/*
+ * Step 7: address space 0 on those tables, the test page ("MALI" words, step 8's target) at TEST_VA and a page
+ * for step 8's job descriptors at JOB_VA. The pages go out of this processor's cache first. What a job sees
+ * through it is step 8's to find out; here: the MMU takes it, and no fault is raised.
  */
 static bool
 mali_address_space(vm_offset_t mali)
 {
-	uint64_t *l0 = mali_table(), *l1 = mali_table(), *l2 = mali_table(), *l3 = mali_table(), *page = mali_table();
-	uint64_t *job = mali_table();
+	uint64_t *page = mali_table(), *job = mali_table();
 	vm_offset_t as = mali + AS_BASE(0);
-	uint64_t root;
 
-	if (l0 == NULL || l1 == NULL || l2 == NULL || l3 == NULL || page == NULL || job == NULL) {
-		say("mali: no memory for the tables\n");
+	mali_regs = mali;
+	if (page == NULL || job == NULL) {
+		say("mali: no memory for the test pages\n");
 		return false;
 	}
 	for (unsigned i = 0; i < 512; i++) {
 		page[i] = 0x4d414c4900000000ull | i;    /* "MALI" and the word's number: for step 8 to read back */
 	}
-	l0[(TEST_VA >> 39) & 511] = kvtophys((vm_offset_t)l1) | PTE_VALID_TABLE;
-	l1[(TEST_VA >> 30) & 511] = kvtophys((vm_offset_t)l2) | PTE_VALID_TABLE;
-	l2[(TEST_VA >> 21) & 511] = kvtophys((vm_offset_t)l3) | PTE_VALID_TABLE;
-	l3[(TEST_VA >> 12) & 511] = kvtophys((vm_offset_t)page) | PTE_VALID_TABLE | PTE_AF | PTE_AP_UNPRIV | PTE_SH_OUTER;
-	l3[(JOB_VA >> 12) & 511] = kvtophys((vm_offset_t)job) | PTE_VALID_TABLE | PTE_AF | PTE_AP_UNPRIV | PTE_SH_OUTER;
+	to_memory(page, 4096);
 	to_memory(job, 4096);
+	if (!map_page(TEST_VA, kvtophys((vm_offset_t)page)) || !map_page(JOB_VA, kvtophys((vm_offset_t)job))) {
+		say("mali: no memory for the tables\n");
+		return false;
+	}
 	test_page = page;
 	job_page = job;
-	to_memory(l0, 4096);
-	to_memory(l1, 4096);
-	to_memory(l2, 4096);
-	to_memory(l3, 4096);
-	to_memory(page, 4096);
-	root = kvtophys((vm_offset_t)l0);
-	say("mali: tables at %#llx (root), page %#llx at GPU address %#llx\n", root, kvtophys((vm_offset_t)page), TEST_VA);
-	wr(as + AS_TRANSTAB_LO, (uint32_t)root);
-	wr(as + AS_TRANSTAB_HI, (uint32_t)(root >> 32));
-	wr(as + AS_MEMATTR_LO, AS_MEMATTR_NC * 0x01010101u);
-	wr(as + AS_MEMATTR_HI, AS_MEMATTR_NC * 0x01010101u);
-	wr(as + AS_TRANSCFG_LO, AS_TRANSCFG_VALUE);
-	wr(as + AS_TRANSCFG_HI, 0);
-	wr(as + AS_COMMAND, AS_COMMAND_UPDATE);
-	if (!mali_wait(mali, AS_BASE(0) + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000)) {
+	say("mali: tables at %#llx (root), page %#llx at GPU address %#llx\n", pt_top_phys, kvtophys((vm_offset_t)page),
+	    TEST_VA);
+	if (!as0_update()) {
 		say("mali: address space 0 still busy after UPDATE (status %#x)\n", rd(as + AS_STATUS));
 		return false;
 	}
@@ -466,7 +592,7 @@ mali_job(vm_offset_t mali, uint32_t type, unsigned word, uint32_t value, const c
 #define GPU_CMD_CLEAN_INV_CACHES        0x08
 #define GPU_IRQ_CLEAN_CACHES_COMPLETED  (1u << 17)
 
-static void
+static bool
 mali_first_job(vm_offset_t mali)
 {
 	static const struct {
@@ -486,7 +612,7 @@ mali_first_job(vm_offset_t mali)
 		mali_job(mali, jobs[i].type, jobs[i].word, WRITE_MAGIC, jobs[i].what);
 	}
 	if (test_page == NULL) {
-		return;
+		return false;
 	}
 	wr(mali + GPU_IRQ_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
 	wr(mali + GPU_COMMAND, GPU_CMD_CLEAN_INV_CACHES);
@@ -510,6 +636,553 @@ mali_first_job(vm_offset_t mali)
 		say("mali: after it all, %s: words %u..%u %#x %#x %#x %#x (untouched: %#x %#x %#x %#x)\n", jobs[i].what,
 		    w - 1, w + 2, target[w - 1], target[w], target[w + 1], target[w + 2], 0x4d414c49u, w / 2 * 2 == w ? w / 2 :
 		    0x4d414c49u, w / 2 * 2 == w ? 0x4d414c49u : (w + 1) / 2, w / 2 * 2 == w ? (w + 2) / 2 : 0x4d414c49u);
+	}
+	/* the verdict: whether a job wrote through the tables at all -- immediate 32 (word 256) or 64 (word 320) */
+	bool wrote32 = target[256] == WRITE_MAGIC, wrote64 = target[320] == WRITE_MAGIC;
+
+	say("mali: step 8: %s (immediate 32 %s, immediate 64 %s)\n", wrote32 || wrote64 ?
+	    "THE GPU RUNS JOBS through its tables" : "NO JOB WROTE ANYTHING", wrote32 ? "written" : "NOT written",
+	    wrote64 ? "written" : "NOT written");
+	return wrote32 || wrote64;
+}
+
+/* ---- step 9: the GPU for programs; the service HakiosMali (iokit/Kernel/hakios.mali.cpp) is the other half ---- */
+
+static uint32_t reached, gpu_id, shader_mask;
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali, CTLFLAG_RD | CTLFLAG_LOCKED, &reached, 0,
+    "how far the Mali came up (boot-arg mali=N): 9 is up for programs");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_id, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_id, 0, "GPU_ID");
+static uint32_t user_said, gl_said, gl_middle;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_user, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &user_said, 0,
+    "what mali_test found: 1 a job ran, 2 no service, 3 no client, 4 no buffer, 5 no mapping, 6 the job did nothing");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_gl, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &gl_said, 0,
+    "what gl_test drew: 1000 + its percentage on the Mali, 2000 + it on the processor");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_gl_middle, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &gl_middle, 0,
+    "the middle pixel of gl_test's picture");
+
+static LCK_GRP_DECLARE(mali_lock_group, "hakios-mali");
+
+/*
+ * kern.hakios.say: a line from any program into the log, the loader's included (where printf from a program
+ * does not go). One that begins with '!' is kept too, and said again with the minute's status line.
+ */
+#define KEPT_LINES 32
+static char kept_lines[KEPT_LINES][200];
+static uint32_t kept_next;
+static LCK_MTX_DECLARE(kept_lock, &mali_lock_group);
+
+static int
+say_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char line[512];
+	size_t length = req->newlen;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return 0;
+	}
+	if (length > sizeof(line) - 1) {
+		length = sizeof(line) - 1;
+	}
+	if (SYSCTL_IN(req, line, length) != 0) {
+		return EINVAL;
+	}
+	line[length] = 0;
+	say("%s%s", line, length != 0 && line[length - 1] == '\n' ? "" : "\n");
+	if (line[0] == '!') {
+		lck_mtx_lock(&kept_lock);
+		strlcpy(kept_lines[kept_next % KEPT_LINES], line + 1, sizeof(kept_lines[0]));
+		kept_next++;
+		lck_mtx_unlock(&kept_lock);
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, say, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    say_line, "A", "a line for the log");
+
+/*
+ * mali_lock: the tables, the addresses and what is known of them. mali_job_lock: held while a job runs, and by
+ * what must not change the address space under one (an UPDATE when entries are taken out); taken before
+ * mali_lock, never after. Making a buffer does not wait for a job.
+ */
+static LCK_MTX_DECLARE(mali_lock, &mali_lock_group);
+static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
+static int mali_wait_event;
+static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
+
+/* until (register & mask) == want, without keeping a core busy: a moment of polling, then naps of 200 us */
+static bool
+wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
+{
+	uint64_t deadline;
+
+	for (int i = 0; i < 20; i++) {
+		if ((rd(mali_regs + at) & mask) == want) {
+			return true;
+		}
+		delay(10);
+	}
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+	while (mach_absolute_time() < deadline) {
+		uint64_t nap;
+
+		if ((rd(mali_regs + at) & mask) == want) {
+			return true;
+		}
+		clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
+		lck_mtx_lock(&mali_wait_lock);
+		(void)lck_mtx_sleep_deadline(&mali_wait_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_wait_event, THREAD_UNINT, nap);
+		lck_mtx_unlock(&mali_wait_lock);
+	}
+	return (rd(mali_regs + at) & mask) == want;
+}
+
+#define AS_FAULTADDRESS_LO      0x20
+#define AS_FAULTADDRESS_HI      0x24
+/*
+ * GPU addresses: from 256 MB on (below: step 7's test pages), up to 1 TB, never given twice -- a translation
+ * fault is then a job using a buffer already given back, or past the end of one, which describe_address says.
+ * 64 KB between buffers: an overrun faults. A buffer of 2 MB or more begins at a multiple of 2 MB, as Linux's
+ * panfrost places it (panfrost_gem_open), and one that may hold a shader neither crosses nor begins at a 4 GB
+ * boundary (its panfrost_drm_mm_color_adjust: the program counter's).
+ */
+#define GPU_ADDRESS_FIRST       0x10000000ull
+#define GPU_ADDRESS_END         (1ull << 40)
+static uint64_t next_address = GPU_ADDRESS_FIRST;
+
+#define MALI_RECENT 4096
+static struct {
+	uint64_t address, size;
+	uint32_t freed, kind;                   /* kind: 0 not said, 1 a panfrost BO, 2 an IOSurface */
+	uint32_t width, height, row_bytes, format, offset;
+} mali_recent[MALI_RECENT];
+static uint32_t mali_recent_next;
+
+/* what a buffer just made is, for describe_address */
+void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
+    uint32_t format, uint32_t offset);
+void
+hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
+    uint32_t format, uint32_t offset)
+{
+	lck_mtx_lock(&mali_lock);
+	for (int i = 0; i < MALI_RECENT; i++) {
+		if (mali_recent[i].address == address && mali_recent[i].size != 0) {
+			mali_recent[i].kind = kind;
+			mali_recent[i].width = width;
+			mali_recent[i].height = height;
+			mali_recent[i].row_bytes = row_bytes;
+			mali_recent[i].format = format;
+			mali_recent[i].offset = offset;
+		}
+	}
+	lck_mtx_unlock(&mali_lock);
+}
+
+static void
+say_kind(int i)
+{
+	if (mali_recent[i].kind == 2) {
+		say("mali:     an IOSurface %ux%u, %u bytes a row, format %#x, from byte %u\n", mali_recent[i].width,
+		    mali_recent[i].height, mali_recent[i].row_bytes, mali_recent[i].format, mali_recent[i].offset);
+	} else {
+		say("mali:     %s\n", mali_recent[i].kind == 1 ? "a panfrost BO" : "made by nothing that said");
+	}
+}
+
+/* with mali_lock held */
+static void
+describe_address(uint64_t address)
+{
+	int below = -1;
+
+	for (int i = 0; i < MALI_RECENT; i++) {
+		if (mali_recent[i].size == 0) {
+			continue;
+		}
+		if (address >= mali_recent[i].address && address < mali_recent[i].address + mali_recent[i].size) {
+			say("mali:   the fault is %#llx into a buffer of %#llx bytes at %#llx, %s\n",
+			    address - mali_recent[i].address, mali_recent[i].size, mali_recent[i].address,
+			    mali_recent[i].freed ? "FREED already" : "still there (a page not entered?)");
+			say_kind(i);
+			return;
+		}
+		if (mali_recent[i].address <= address && (below < 0 || mali_recent[i].address > mali_recent[below].address)) {
+			below = i;
+		}
+	}
+	if (below >= 0) {
+		say("mali:   the fault is %#llx past the end of a buffer of %#llx bytes at %#llx (%s)\n",
+		    address - (mali_recent[below].address + mali_recent[below].size), mali_recent[below].size,
+		    mali_recent[below].address, mali_recent[below].freed ? "freed" : "live");
+		say_kind(below);
+	} else {
+		say("mali:   the fault is in no buffer of the last %u\n", MALI_RECENT);
+	}
+}
+
+/* the last job that did not finish, said again every minute */
+static struct {
+	uint32_t count, slot, raw, status, mmu, fault;
+	uint64_t chain, fault_address, walk[4];
+} last_failure;
+
+bool hakios_mali_ready(void);
+bool
+hakios_mali_ready(void)
+{
+	return reached >= 9;
+}
+
+/* Linux's DRM_PANFROST_PARAM_*, in its order, from the registers they come from */
+bool hakios_mali_parameter(uint32_t which, uint64_t *value);
+bool
+hakios_mali_parameter(uint32_t which, uint64_t *value)
+{
+	static const uint16_t simple[] = {
+		[5] = 0xe00,    /* STACK_PRESENT */
+		[6] = 0x018, [7] = 0x01c, [8] = 0x004, [9] = 0x008, [10] = 0x00c, [11] = 0x010, [12] = 0x014,
+		[13] = 0x0ac, [14] = 0x0a0, [15] = 0x0a4, [16] = 0x0a8, [17] = 0x300,
+		[18] = 0x0b0, [19] = 0x0b4, [20] = 0x0b8, [21] = 0x0bc,
+		[40] = 0x04c,   /* AFBC_FEATURES: 0 where the GPU has AFBC (Mesa's panfrost_query_afbc) */
+	};
+
+	if (!hakios_mali_ready()) {
+		return false;
+	}
+	switch (which) {
+	case 0:                                 /* GPU_PROD_ID */
+		*value = gpu_id >> 16;
+		return true;
+	case 1:                                 /* GPU_REVISION */
+		*value = gpu_id & 0xffff;
+		return true;
+	case 2:                                 /* SHADER_PRESENT, TILER_PRESENT, L2_PRESENT */
+	case 3:
+	case 4:
+		*value = rd(mali_regs + 0x100 + (which - 2) * 0x10) | ((uint64_t)rd(mali_regs + 0x104 + (which - 2) * 0x10) << 32);
+		return true;
+	case 38:                                /* NR_CORE_GROUPS */
+		*value = 1;
+		return true;
+	case 39:
+		/*
+		 * THREAD_TLS_ALLOC (0x310), never less than THREAD_MAX_THREADS: the Infinix's G52 answered 0 there,
+		 * panfrost sized a spilling shader's stack by the threads, and the GPU, which gives each core more
+		 * stacks than that, wrote past the end of it (25 October there).
+		 */
+		*value = rd(mali_regs + 0x310);
+		if (*value < rd(mali_regs + 0x0a0)) {
+			*value = rd(mali_regs + 0x0a0);
+		}
+		return true;
+	default:
+		if (which >= 22 && which <= 37) {       /* JS_FEATURES0..15 */
+			*value = rd(mali_regs + 0x0c0 + (which - 22) * 4);
+			return true;
+		}
+		if (which < sizeof(simple) / sizeof(simple[0]) && simple[which] != 0) {
+			*value = rd(mali_regs + simple[which]);
+			return true;
+		}
+		return false;
+	}
+}
+
+/* `size` bytes of GPU addresses for a buffer (`executable`: it may hold a shader); 0: none left */
+uint64_t hakios_mali_address(uint64_t size, bool executable);
+uint64_t
+hakios_mali_address(uint64_t size, bool executable)
+{
+	uint64_t address;
+
+	lck_mtx_lock(&mali_lock);
+	address = next_address;
+	if (size >= (2ull << 20)) {
+		address = (address + (2ull << 20) - 1) & ~((2ull << 20) - 1);
+	}
+	if (executable && ((address & 0xffffffffull) == 0 || (address >> 32) != ((address + size - 1) >> 32))) {
+		/* the next 4 GB, from 64 KB into it (2 MB for a buffer that big: still at a multiple of 2 MB) */
+		address = ((address >> 32) + 1) << 32 | (size >= (2ull << 20) ? (2ull << 20) : 0x10000);
+	}
+	if (size > (4ull << 30) - 0x20000 && executable) {
+		address = 0;
+	} else if (address + size > GPU_ADDRESS_END) {
+		address = 0;
+	} else {
+		next_address = address + ((size + 0xffff) & ~0xffffull) + 0x10000;
+		mali_recent[mali_recent_next % MALI_RECENT].address = address;
+		mali_recent[mali_recent_next % MALI_RECENT].size = size;
+		mali_recent[mali_recent_next % MALI_RECENT].freed = 0;
+		mali_recent[mali_recent_next % MALI_RECENT].kind = 0;
+		mali_recent_next++;
+	}
+	lck_mtx_unlock(&mali_lock);
+	return address;
+}
+
+bool hakios_mali_map(uint64_t gpu, uint64_t phys);
+bool
+hakios_mali_map(uint64_t gpu, uint64_t phys)
+{
+	bool done;
+
+	lck_mtx_lock(&mali_lock);
+	done = map_page(gpu, phys);
+	lck_mtx_unlock(&mali_lock);
+	return done;
+}
+
+/* the entries of a buffer taken out, and the MMU told (its TLB may hold them) */
+void hakios_mali_unmap(uint64_t gpu, uint64_t size);
+void
+hakios_mali_unmap(uint64_t gpu, uint64_t size)
+{
+	lck_mtx_lock(&mali_lock);
+	for (int i = 0; i < MALI_RECENT; i++) {
+		if (mali_recent[i].address == gpu && mali_recent[i].size != 0) {
+			mali_recent[i].freed = 1;
+		}
+	}
+	for (uint64_t at = gpu; at < gpu + size; at += 4096) {        /* the GPU's pages, not the kernel's 16 KB */
+		uint64_t *entry = pt_entry(at, false);
+
+		if (entry != NULL && *entry != 0) {
+			*entry = 0;
+			to_memory(entry, sizeof(*entry));
+		}
+	}
+	lck_mtx_unlock(&mali_lock);
+	lck_mtx_lock(&mali_job_lock);
+	lck_mtx_lock(&mali_lock);
+	(void)as0_update();
+	lck_mtx_unlock(&mali_lock);
+	lck_mtx_unlock(&mali_job_lock);
+}
+
+/* with mali_lock held: the entries of each level for GPU address `gpu`, as far as there are tables */
+static void
+walk_tables(uint64_t gpu, uint64_t walk[4])
+{
+	uint64_t *table = pt_top;
+
+	for (int level = 0; level < 4; level++) {
+		walk[level] = table == NULL ? 0 : table[(gpu >> (39 - 9 * level)) & 511];
+		table = table != NULL && (walk[level] & 1) && level < 3 ? (uint64_t *)phystokv(walk[level] & PTE_ADDRESS) : NULL;
+	}
+}
+
+static bool mali_power_cores(vm_offset_t mali);
+
+/*
+ * One job chain from GPU address `chain`, run to its end: fragment jobs on slot 0, the rest on slot 1 (Linux's
+ * panfrost). 0 when it finished; otherwise the slot's status, or 0xff for no answer within a second -- and then
+ * the GPU is reset and set up again, so the next one finds it working.
+ */
+#define JS0     JS_BASE(0)
+#define JS1     JS_BASE(1)
+uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
+uint32_t
+hakios_mali_submit(uint64_t chain, bool fragment)
+{
+	uint32_t slot = fragment ? 0 : 1, js = fragment ? JS0 : JS1, raw, status = 0;
+	bool finished;
+
+	lck_mtx_lock(&mali_job_lock);
+	lck_mtx_lock(&mali_lock);
+	wr(mali_regs + JOB_IRQ_CLEAR, (1u << slot) | (1u << (slot + 16)));
+	wr(mali_regs + js + JS_HEAD_NEXT_LO, (uint32_t)chain);
+	wr(mali_regs + js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
+	wr(mali_regs + js + JS_AFFINITY_NEXT_LO, shader_mask);
+	wr(mali_regs + js + JS_AFFINITY_NEXT_HI, 0);
+	wr(mali_regs + js + JS_CONFIG_NEXT, JS_CONFIG_VALUE);
+	wr(mali_regs + js + JS_COMMAND_NEXT, JS_COMMAND_START);
+	lck_mtx_unlock(&mali_lock);
+	finished = wait_job(JOB_IRQ_RAWSTAT, (1u << slot) | (1u << (slot + 16)), 1u << slot, 1000);
+	lck_mtx_lock(&mali_lock);
+	if (!finished) {
+		vm_offset_t as = mali_regs + AS_BASE(0);
+
+		raw = rd(mali_regs + JOB_IRQ_RAWSTAT);
+		status = (raw & (1u << (slot + 16))) ? rd(mali_regs + js + JS_STATUS) : 0xff;
+		last_failure.count++;
+		last_failure.slot = slot;
+		last_failure.raw = raw;
+		last_failure.status = rd(mali_regs + js + JS_STATUS);
+		last_failure.mmu = rd(mali_regs + MMU_IRQ_RAWSTAT);
+		last_failure.fault = rd(as + AS_FAULTSTATUS);
+		last_failure.fault_address = rd(as + AS_FAULTADDRESS_LO) | ((uint64_t)rd(as + AS_FAULTADDRESS_HI) << 32);
+		last_failure.chain = chain;
+		walk_tables(last_failure.fault_address, last_failure.walk);
+		say("mali: a job chain at %#llx on slot %u did not finish: interrupts %#x, status %#x, MMU %#x, fault %#x at "
+		    "%#llx\n", chain, slot, raw, last_failure.status, last_failure.mmu, last_failure.fault,
+		    last_failure.fault_address);
+		if (last_failure.fault != 0) {
+			describe_address(last_failure.fault_address);
+		}
+		if (!(raw & (1u << (slot + 16)))) {
+			wr(mali_regs + js + JS_COMMAND, JS_COMMAND_HARD_STOP);
+			delay(1000);
+		}
+		/* a soft reset, the cores and address space 0 as they were: what the next job needs */
+		if (!mali_power_cores(mali_regs) || !as0_update()) {
+			say("mali: the GPU did not come back after the failed job\n");
+		}
+	}
+	wr(mali_regs + JOB_IRQ_CLEAR, (1u << slot) | (1u << (slot + 16)));
+	lck_mtx_unlock(&mali_lock);
+	lck_mtx_unlock(&mali_job_lock);
+	return status;
+}
+
+/*
+ * The jobs in a queue, run by a thread of their own: a submission returns at once with the job's number, and
+ * whoever needs a job done waits for that number (hakios_mali_wait). Run one by one in the order given, which is
+ * the order panfrost needs -- a pass's vertex and tiler chain before its fragment chain, a pass before the next
+ * that reads it (the Infinix's, since 24 October there).
+ */
+#define MALI_QUEUE      64
+static struct {
+	uint64_t chain, seq, queued;
+	bool fragment;
+} mali_queue[MALI_QUEUE];
+static unsigned mali_queue_head, mali_queue_count;
+static uint64_t mali_queued_seq, mali_done_seq;
+static bool mali_worker_started;
+static uint64_t mali_busy[2], mali_jobs[2];     /* since the last status line: vertex and tiler, fragment */
+static LCK_MTX_DECLARE(mali_queue_lock, &mali_lock_group);
+
+static void
+mali_worker(__unused void *parameter, __unused wait_result_t result)
+{
+	for (;;) {
+		uint64_t chain, seq, began, ns;
+		bool fragment;
+
+		lck_mtx_lock(&mali_queue_lock);
+		while (mali_queue_count == 0) {
+			lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_count, THREAD_UNINT);
+		}
+		chain = mali_queue[mali_queue_head].chain;
+		seq = mali_queue[mali_queue_head].seq;
+		fragment = mali_queue[mali_queue_head].fragment;
+		lck_mtx_unlock(&mali_queue_lock);
+
+		began = mach_absolute_time();
+		if (hakios_mali_submit(chain, fragment) != 0) {
+			OSIncrementAtomic((SInt32 *)&gMaliFailed);
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+
+		lck_mtx_lock(&mali_queue_lock);
+		mali_busy[fragment] += ns;
+		mali_jobs[fragment]++;
+		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
+		mali_queue_count--;
+		mali_done_seq = seq;
+		lck_mtx_unlock(&mali_queue_lock);
+		wakeup((caddr_t)&mali_done_seq);
+		wakeup((caddr_t)&mali_queue_head);      /* (room in the queue) */
+	}
+}
+
+/* a job chain into the queue: its number */
+uint64_t hakios_mali_enqueue(uint64_t chain, bool fragment);
+uint64_t
+hakios_mali_enqueue(uint64_t chain, bool fragment)
+{
+	uint64_t seq;
+	unsigned at;
+
+	lck_mtx_lock(&mali_queue_lock);
+	if (!mali_worker_started) {
+		thread_t thread;
+
+		if (kernel_thread_start(mali_worker, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "the Mali's jobs");
+			thread_deallocate(thread);
+			mali_worker_started = true;
+		}
+	}
+	while (mali_queue_count == MALI_QUEUE) {
+		lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_head, THREAD_UNINT);
+	}
+	seq = ++mali_queued_seq;
+	at = (mali_queue_head + mali_queue_count) % MALI_QUEUE;
+	mali_queue[at].chain = chain;
+	mali_queue[at].fragment = fragment;
+	mali_queue[at].seq = seq;
+	mali_queue[at].queued = mach_absolute_time();
+	mali_queue_count++;
+	lck_mtx_unlock(&mali_queue_lock);
+	wakeup((caddr_t)&mali_queue_count);
+	return seq;
+}
+
+/* until job `seq` is done: true when it is; with timeout 0 only a look */
+bool hakios_mali_wait(uint64_t seq, uint64_t timeout_ns);
+bool
+hakios_mali_wait(uint64_t seq, uint64_t timeout_ns)
+{
+	uint64_t deadline;
+	bool done;
+
+	if (timeout_ns > 10ull * NSEC_PER_SEC) {
+		timeout_ns = 10ull * NSEC_PER_SEC;     /* (an "infinite" one, INT64_MAX, would wrap) */
+	}
+	nanoseconds_to_absolutetime(timeout_ns, &deadline);
+	deadline += mach_absolute_time();
+	lck_mtx_lock(&mali_queue_lock);
+	while (mali_done_seq < seq && timeout_ns != 0 && mach_absolute_time() < deadline) {
+		lck_mtx_sleep_deadline(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_done_seq, THREAD_UNINT, deadline);
+	}
+	done = mali_done_seq >= seq;
+	lck_mtx_unlock(&mali_queue_lock);
+	return done;
+}
+
+/* this processor's cache over a buffer's memory, cleaned and invalidated (the GPU does not see it otherwise) */
+void hakios_mali_to_memory(const void *start, uint64_t size);
+void
+hakios_mali_to_memory(const void *start, uint64_t size)
+{
+	to_memory(start, (vm_size_t)size);
+}
+
+/* step 9's minute: how it goes, where the log keeps it */
+static void
+mali_status(void)
+{
+	uint64_t busy[2], jobs[2];
+
+	lck_mtx_lock(&mali_queue_lock);
+	busy[0] = mali_busy[0];
+	busy[1] = mali_busy[1];
+	jobs[0] = mali_jobs[0];
+	jobs[1] = mali_jobs[1];
+	mali_busy[0] = mali_busy[1] = mali_jobs[0] = mali_jobs[1] = 0;
+	lck_mtx_unlock(&mali_queue_lock);
+	say("mali: step 9: %u clients, %u buffers, %u job chains (%u failed), %u pictures shown; mali_test says %u%s; "
+	    "the last minute: vertex and tiler %llu jobs %llu ms, fragment %llu jobs %llu ms\n", gMaliClients, gMaliBuffers,
+	    gMaliSubmits, gMaliFailed, gMaliShown, user_said, user_said == 1 ? " (a program ran a job)" : "", jobs[0],
+	    busy[0] / 1000000, jobs[1], busy[1] / 1000000);
+	lck_mtx_lock(&kept_lock);
+	for (uint32_t i = kept_next > KEPT_LINES ? kept_next - KEPT_LINES : 0; i < kept_next; i++) {
+		say("kept: %s\n", kept_lines[i % KEPT_LINES]);
+	}
+	lck_mtx_unlock(&kept_lock);
+	if (gl_said != 0) {
+		say("mali: gl_test drew on %s; %u%% of the picture inside the triangle (26%% by geometry); the middle pixel "
+		    "red %u green %u blue %u alpha %u\n", gl_said / 1000 == 1 ? "THE MALI" : "the processor", gl_said % 1000,
+		    gl_middle & 0xff, (gl_middle >> 8) & 0xff, (gl_middle >> 16) & 0xff, gl_middle >> 24);
+	}
+	if (last_failure.count != 0) {
+		say("mali: the last of %u unfinished: slot %u, chain at %#llx, interrupts %#x, slot status %#x, MMU "
+		    "interrupts %#x, fault status %#x at %#llx; the tables for it: %#llx %#llx %#llx %#llx\n",
+		    last_failure.count, last_failure.slot, last_failure.chain, last_failure.raw, last_failure.status,
+		    last_failure.mmu, last_failure.fault, last_failure.fault_address, last_failure.walk[0],
+		    last_failure.walk[1], last_failure.walk[2], last_failure.walk[3]);
 	}
 }
 
@@ -627,6 +1300,7 @@ mali_thread(void *parameter, __unused wait_result_t result)
 
 	say("mali: step 5: the Mali's ID registers\n");
 	mali_ids();
+	reached = 5;
 	if (steps < 6) {
 		goto out;
 	}
@@ -635,17 +1309,39 @@ mali_thread(void *parameter, __unused wait_result_t result)
 	if (!mali_power_cores(ml_io_map(MALI_PHYS, MALI_SIZE))) {
 		goto out;
 	}
+	reached = 6;
 	if (steps < 7) {
 		goto out;
 	}
 
-	say("mali: step 7: address space 0 of the GPU's MMU, one test page mapped\n");
-	if (!mali_address_space(ml_io_map(MALI_PHYS, MALI_SIZE)) || steps < 8) {
+	say("mali: step 7: address space 0 of the GPU's MMU on tables of ours, a test page mapped\n");
+	if (!mali_address_space(ml_io_map(MALI_PHYS, MALI_SIZE))) {
+		goto out;
+	}
+	reached = 7;
+	if (steps < 8) {
 		goto out;
 	}
 
-	say("mali: step 8: the first job, a WRITE_VALUE into the test page\n");
-	mali_first_job(ml_io_map(MALI_PHYS, MALI_SIZE));
+	say("mali: step 8: the first jobs, every WRITE_VALUE type into the test page\n");
+	if (!mali_first_job(mali_regs)) {
+		goto out;
+	}
+	reached = 8;
+	if (steps < 9) {
+		goto out;
+	}
+
+	gpu_id = rd(mali_regs + GPU_ID);
+	shader_mask = rd(mali_regs + SHADER_PRESENT_LO);
+	reached = 9;
+	say("mali: step 9: THE GPU IS UP FOR PROGRAMS: the service HakiosMali (GPU_ID %#x, shader cores %#x)\n", gpu_id,
+	    shader_mask);
+	HakiosMaliStart();
+	for (;;) {
+		delay(60 * 1000 * 1000);
+		mali_status();
+	}
 out:
 	say("mali: stopping (mali=%u)\n", steps);
 	thread_terminate(current_thread());

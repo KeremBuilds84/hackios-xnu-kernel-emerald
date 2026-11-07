@@ -49,6 +49,10 @@
 #                                   and nothing changes (src/inject.c, opengl_es()).
 #                                   GL=test: only the library and bin/gl_test (a triangle, src/gl_test.c;
 #                                   RC_JOBS=rc.jobs.gltest runs it); the window server stays as it is.
+#                                   On a Mali (emerald's G57; the kernel's boot-arg mali=9) with
+#                                   DRIVERS=softpipe,panfrost: Mesa's panfrost (tools/mk-mesa.sh) in
+#                                   place of freedreno; RC_JOBS=rc.jobs.mali runs bin/mali_test (a job
+#                                   with no Mesa) and then gl_test.
 #                      ADSP=1       with the audio DSP's firmware from ../fw-audio in fw/ (20 MB; for the
 #                                   kernel's adsp_step=N, bsd/dev/hakios.adsp.c, which runs before the root is
 #                                   mounted). Not beside GL=1: the two do not fit the 64 MB the loader takes with
@@ -190,6 +194,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -o obj/hello_dyn src/hello_dyn.c
 		$DYN -framework CoreFoundation -o obj/svc_test src/svc_test.c
 		$DYN -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o obj/surf_test src/surf_test.c
+		# a job on a Mali through the kernel's HakiosMali, no Mesa (emerald's, mali=9; rc.jobs.mali runs it)
+		$DYN -framework CoreFoundation -framework IOKit -o obj/mali_test src/mali_test.c
 		$DYN -o obj/rwtouch src/rwtouch.c
 		$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o obj/sound_test src/sound_test.c
 		$DYN -framework CoreFoundation -lMobileGestalt -o obj/mg_test src/mg_test.c
@@ -264,9 +270,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -bundle -framework CoreFoundation -o obj/HakiosAudio src/audio_plugin.c
 		if [ -n "$GL" ]; then
 			# the OpenGL ES library, and the table of functions that hands CoreAnimation's calls to it
-			# (Mesa says beside the library what it was built from: one from other patches is built again)
+			# (Mesa says beside the library what it was built from: one from other patches, or for other
+			# drivers -- DRIVERS=softpipe,panfrost for a Mali, emerald's -- is built again)
 			M=../xnu-deps/build/mesa/out
-			[ "$(cat $M/built-from 2>/dev/null)" = "$(cat ../tools/mesa/*.patch ../tools/mesa/hakios-drm/* | sha256sum)" ] ||
+			export DRIVERS=${DRIVERS:-softpipe,freedreno}
+			[ "$(cat $M/built-from 2>/dev/null)" = "$( { cat ../tools/mesa/*.patch ../tools/mesa/hakios-drm/*; echo "$DRIVERS"; } | sha256sum)" ] ||
 				../tools/mk-mesa.sh
 			./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl.c > obj/eagl_gen.h
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.gl.dylib -Iobj -framework CoreFoundation \
@@ -285,6 +293,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		fi
 	fi
 	cp obj/hello_dyn obj/svc_test obj/surf_test obj/rwtouch obj/mg_test root/bin/
+	[ -f obj/mali_test ] && cp obj/mali_test root/bin/      # (a prebuilt/ from before this program has none)
 	[ -f obj/cpu_test ] && cp obj/cpu_test root/bin/        # (a prebuilt/ from before this program has none)
 	[ -f obj/cow_test ] && cp obj/cow_test root/bin/
 	[ -f obj/cg_test ] && cp obj/cg_test root/bin/
