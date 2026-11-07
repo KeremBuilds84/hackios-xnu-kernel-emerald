@@ -50,6 +50,7 @@
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern bool hakios_mtk_pmic_read(uint32_t address, uint16_t *value);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -360,7 +361,7 @@ mali_power_cores(vm_offset_t mali)
 	return true;
 }
 
-/* a 4K table out of a page of the kernel's (physically contiguous within it); NULL when there is no memory */
+/* a 4K page out of a page of the kernel's (contiguous within it): step 7's test and job pages; NULL: no memory */
 static uint64_t *
 mali_table(void)
 {
@@ -381,7 +382,7 @@ static void
 to_memory(const void *start, vm_size_t size)
 {
 	for (uintptr_t line = (uintptr_t)start & ~(uintptr_t)63; line < (uintptr_t)start + size; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");     /* after every store before it */
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
@@ -389,48 +390,132 @@ to_memory(const void *start, vm_size_t size)
 /*
  * The GPU's own tables, for step 7's test page and for every buffer of step 9: ordinary AArch64 stage-1
  * tables with 4 KB pages, as Linux's panfrost and kbase give this GPU (AS_TRANSCFG mode 6), four levels for 48
- * bits of address -- indexed by bits 47..39, 38..30, 29..21, 20..12. A table is 4 KB of one of the kernel's
- * pages (mali_table). A page's entry: its address, the access flag, inner shareable, read and write (AP 01),
- * attribute 0, the low bits 11. The walker reads the tables uncached (AS_TRANSCFG_VALUE), and an entry is
- * pushed out of this processor's cache as it is written. That is not all a new entry needs here: what the MMU
- * has read of the tables, it keeps -- on 7 November every job of a program's faulted, translation faults at
- * levels 2 and 3 (0xc2, 0xc3) on pages whose entries were there, while the test page entered before the first
- * walk went through. The Infinix's mali_fastmap (no command for a buffer entered, its G52 taking that) is not
- * this G57's: after entries change the MMU is told, as Linux's panfrost does after every map and unmap
- * (as0_flush). With mali_lock held, or before anyone else runs.
+ * bits of address -- indexed by bits 47..39, 38..30, 29..21, 20..12. A page's entry: its address, the access
+ * flag, inner shareable, read and write (AP 01), attribute 0, the low bits 11. The walker reads the tables
+ * uncached (AS_TRANSCFG_VALUE), and after entries change the MMU is told, as Linux's panfrost does after every
+ * map and unmap (as0_flush).
+ *
+ * Where the tables live. Until 7 November: in pages of the kernel's, written through this processor's cache
+ * and each entry pushed out of it (dc civac, dsb -- in that order in the code compiled). On two boots of that
+ * day every job of a program's faulted, translation faults at levels 2 and 3 (0xc2, 0xc3), on entries this
+ * processor read back as there; the second job on the same buffer faulted the same after the soft reset and a
+ * fresh UPDATE that followed the first, and the same again with LOCK + FLUSH_PT after every buffer -- with
+ * nothing of the GPU's left from before, the walker read memory, and memory did not hold what was written
+ * through the cache. Entries written before step 8 were found (its jobs ran). Now the tables are blocks of
+ * physically contiguous memory, their lines pushed out of every cache once, and from then on read and written
+ * only through a second, uncached (write-combined) mapping of them -- what Linux's dma_alloc_coherent gives a
+ * device that does not snoop, and how this phone's CONNSYS shares memory here (ml_io_map_unmappable,
+ * VM_WIMG_WCOMB): what this processor writes is in memory once a dsb is done, and what it reads there is what
+ * the walker reads. Every entry is read back as it is written (pt_bad_writes), and a failed job says what
+ * memory holds for its fault (walk_tables): there, a level missing is memory's; every level there, the GPU's.
+ * With mali_lock held, or before anyone else runs.
  */
 static uint64_t *pt_top;
 static uint64_t pt_top_phys;
 static vm_offset_t mali_regs;                   /* the Mali's registers, once step 7 has them */
 
+/* the tables' memory: blocks of it, each its uncached view and where it is; tables handed out of the last */
+#define PT_BLOCKS               64
+static struct {
+	vm_offset_t view;                       /* the uncached (write-combined) mapping */
+	uint64_t phys;
+	uint32_t size;
+} pt_block[PT_BLOCKS];
+static unsigned pt_blocks;
+static uint32_t pt_used;                        /* bytes of the last block handed out */
+static uint32_t pt_bad_writes;                  /* entries that read back other than written */
+
+/* one more block: physically contiguous, out of every cache, then seen only uncached */
+static bool
+pt_block_add(void)
+{
+	static const uint32_t sizes[] = { 2u << 20, 256u << 10, 64u << 10 };
+
+	if (pt_blocks == PT_BLOCKS) {
+		say("mali: no room for more of the tables' memory (%u blocks)\n", pt_blocks);
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		vm_offset_t kernel = 0;
+		volatile uint64_t *view;
+		uint64_t phys;
+
+		if (kmem_alloc_contig(kernel_map, &kernel, sizes[i], PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			continue;
+		}
+		phys = kvtophys(kernel);
+		to_memory((const void *)kernel, sizes[i]);      /* its zeroes in memory, no line of it in a cache */
+		view = (volatile uint64_t *)ml_io_map_wcomb(phys, sizes[i]);
+		for (uint32_t w = 0; w < sizes[i] / 8; w++) {
+			view[w] = 0;                    /* and zero again where the walker reads, word by word */
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		pt_block[pt_blocks].view = (vm_offset_t)view;
+		pt_block[pt_blocks].phys = phys;
+		pt_block[pt_blocks].size = sizes[i];
+		pt_blocks++;
+		pt_used = 0;
+		say("mali: the tables' memory: block %u, %u KB at %#llx, read and written uncached\n", pt_blocks,
+		    sizes[i] >> 10, phys);
+		return true;
+	}
+	say("mali: no contiguous memory for the tables\n");
+	return false;
+}
+
+/* a new table, zero: its uncached view, and where it is in `phys` */
 static uint64_t *
 pt_new(uint64_t *phys)
 {
-	uint64_t *table = mali_table();
+	uint64_t *table;
 
-	if (table == NULL) {
+	if ((pt_blocks == 0 || pt_used + 4096 > pt_block[pt_blocks - 1].size) && !pt_block_add()) {
 		return NULL;
 	}
-	to_memory(table, 4096);                 /* its zeroes in memory, where the walk reads them */
-	*phys = kvtophys((vm_offset_t)table);
+	table = (uint64_t *)(pt_block[pt_blocks - 1].view + pt_used);
+	*phys = pt_block[pt_blocks - 1].phys + pt_used;
+	pt_used += 4096;
 	return table;
+}
+
+/* the uncached view of the table at `phys`; NULL if it is not one of ours */
+static uint64_t *
+pt_view(uint64_t phys)
+{
+	for (unsigned i = 0; i < pt_blocks; i++) {
+		if (phys >= pt_block[i].phys && phys - pt_block[i].phys < pt_block[i].size) {
+			return (uint64_t *)(pt_block[i].view + (phys - pt_block[i].phys));
+		}
+	}
+	return NULL;
+}
+
+/* an entry written, done (dsb), and read back from where the walker reads it */
+static void
+pt_set(uint64_t *entry, uint64_t value)
+{
+	*(volatile uint64_t *)entry = value;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (*(volatile uint64_t *)entry != value) {
+		pt_bad_writes++;
+	}
 }
 
 /* the table below `entry`, made if there is none yet (when `make`) */
 static uint64_t *
 pt_below(uint64_t *entry, bool make)
 {
-	uint64_t phys;
+	uint64_t phys, value = *(volatile uint64_t *)entry;
 	uint64_t *table;
 
-	if (*entry & 1) {
-		return (uint64_t *)phystokv(*entry & PTE_ADDRESS);
+	if (value & 1) {
+		return pt_view(value & PTE_ADDRESS);
 	}
 	if (!make || (table = pt_new(&phys)) == NULL) {
 		return NULL;
 	}
-	*entry = phys | PTE_TABLE;
-	to_memory(entry, sizeof(*entry));
+	pt_set(entry, phys | PTE_TABLE);
 	return table;
 }
 
@@ -458,8 +543,7 @@ map_page(uint64_t gpu, uint64_t phys)
 	if (entry == NULL) {
 		return false;
 	}
-	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
-	to_memory(entry, sizeof(*entry));
+	pt_set(entry, (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE);
 	return true;
 }
 
@@ -1040,25 +1124,33 @@ hakios_mali_unmap(uint64_t gpu, uint64_t size)
 	for (uint64_t at = gpu; at < gpu + size; at += 4096) {        /* the GPU's pages, not the kernel's 16 KB */
 		uint64_t *entry = pt_entry(at, false);
 
-		if (entry != NULL && *entry != 0) {
-			*entry = 0;
-			to_memory(entry, sizeof(*entry));
+		if (entry != NULL && *(volatile uint64_t *)entry != 0) {
+			pt_set(entry, 0);
 		}
 	}
 	(void)as0_flush(gpu, size);
 	lck_mtx_unlock(&mali_lock);
 }
 
-/* with mali_lock held: the entries of each level for GPU address `gpu`, as far as there are tables */
-static void
+/*
+ * With mali_lock held: the entries of each level for GPU address `gpu`, as far as there are tables -- read
+ * through the tables' uncached view, so as memory holds them, where the walker reads. The first level without
+ * a valid entry, or 4 when all four are there.
+ */
+static int
 walk_tables(uint64_t gpu, uint64_t walk[4])
 {
-	uint64_t *table = pt_top;
+	volatile uint64_t *table = pt_top;
+	int missing = 4;
 
 	for (int level = 0; level < 4; level++) {
 		walk[level] = table == NULL ? 0 : table[(gpu >> (39 - 9 * level)) & 511];
-		table = table != NULL && (walk[level] & 1) && level < 3 ? (uint64_t *)phystokv(walk[level] & PTE_ADDRESS) : NULL;
+		if (!(walk[level] & 1) && missing == 4) {
+			missing = level;
+		}
+		table = table != NULL && (walk[level] & 1) && level < 3 ? pt_view(walk[level] & PTE_ADDRESS) : NULL;
 	}
+	return missing;
 }
 
 static bool mali_power_cores(vm_offset_t mali);
@@ -1102,12 +1194,20 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 		last_failure.fault = rd(as + AS_FAULTSTATUS);
 		last_failure.fault_address = rd(as + AS_FAULTADDRESS_LO) | ((uint64_t)rd(as + AS_FAULTADDRESS_HI) << 32);
 		last_failure.chain = chain;
-		walk_tables(last_failure.fault_address, last_failure.walk);
+		int missing = walk_tables(last_failure.fault_address, last_failure.walk);
+
 		say("mali: a job chain at %#llx on slot %u did not finish: interrupts %#x, status %#x, MMU %#x, fault %#x at "
 		    "%#llx\n", chain, slot, raw, last_failure.status, last_failure.mmu, last_failure.fault,
 		    last_failure.fault_address);
 		if (last_failure.fault != 0) {
 			describe_address(last_failure.fault_address);
+			/* what memory holds for it, where the walker reads: the verdict between the two sides */
+			say("mali:   in memory: %#llx %#llx %#llx %#llx -- %s (fault level %u); entries that read back "
+			    "wrong so far: %u\n", last_failure.walk[0], last_failure.walk[1], last_failure.walk[2],
+			    last_failure.walk[3], missing == 4 ? "EVERY LEVEL THERE: the GPU did not read what memory holds" :
+			    missing == 0 ? "level 0 missing in memory" : missing == 1 ? "level 1 missing in memory" :
+			    missing == 2 ? "level 2 missing in memory" : "level 3 missing in memory",
+			    last_failure.fault & 7, pt_bad_writes);
 		}
 		if (!(raw & (1u << (slot + 16)))) {
 			wr(mali_regs + js + JS_COMMAND, JS_COMMAND_HARD_STOP);
