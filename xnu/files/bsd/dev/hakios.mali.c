@@ -168,12 +168,15 @@ rd(vm_offset_t address)
 #define AS_COMMAND_UPDATE       1
 #define AS_STATUS_ACTIVE        1
 /*
- * AArch64 4K tables, 48-bit addresses (INA_BITS 55 - 48), read-allocate; the walker's reads uncached
- * (PTW_MEMATTR 1) -- or write-back through the GPU's L2 (PTW_MEMATTR 2), which is what Linux's panfrost
- * (mmu_cfg_init: 0x420001c6 for a GPU that is not I/O-coherent) and kbase (kbase_mmu_hw_configure) give it;
- * the uncached walk is this port's alone. Step 8b tries both; mali_transcfg is the one in use.
+ * AArch64 4K tables, 48-bit addresses (INA_BITS 55 - 48). Three ways the walker can read them: uncached
+ * (PTW_MEMATTR 1) with read-allocate (bit 30) -- what this port had through step 8, a mix no other driver
+ * uses; uncached without read-allocate -- the Infinix Hot 20's mali_fastmap (hakios-mt6768 redwood_mali.c,
+ * TRANSCFG_WALK_NC); write-back through the GPU's L2 with read-allocate -- Linux panfrost's (mmu_cfg_init,
+ * 0x420001c6 for a GPU that is not I/O-coherent), kbase's, and the Infinix's without mali_fastmap. Step 8b
+ * tries them (walk_modes); mali_transcfg is the one in use.
  */
 #define AS_TRANSCFG_VALUE       (6u | ((55u - 48u) << 6) | (1u << 24) | (1u << 30))
+#define AS_TRANSCFG_NC_NO_RA    (6u | ((55u - 48u) << 6) | (1u << 24))
 #define AS_TRANSCFG_WRITE_BACK  (6u | ((55u - 48u) << 6) | (2u << 24) | (1u << 30))
 /*
  * Every attribute index 0x88: "implementation defined" write-back in the GPU's own caches, which is kbase's
@@ -397,9 +400,8 @@ to_memory(const void *start, vm_size_t size)
  * The GPU's own tables, for step 7's test page and for every buffer of step 9: ordinary AArch64 stage-1
  * tables with 4 KB pages, as Linux's panfrost and kbase give this GPU (AS_TRANSCFG mode 6), four levels for 48
  * bits of address -- indexed by bits 47..39, 38..30, 29..21, 20..12. A page's entry: its address, the access
- * flag, inner shareable, read and write (AP 01), attribute 0, the low bits 11. The walker reads the tables
- * uncached (AS_TRANSCFG_VALUE), and after entries change the MMU is told, as Linux's panfrost does after every
- * map and unmap (as0_flush).
+ * flag, inner shareable, read and write (AP 01), attribute 0, the low bits 11. How the walker reads them and
+ * what the MMU is told after entries change is walk_modes[mali_walk] (step 8b chooses it).
  *
  * Where the tables live. Until 7 November: in pages of the kernel's, written through this processor's cache
  * and each entry pushed out of it (dc civac, dsb -- in that order in the code compiled). On two boots of that
@@ -620,8 +622,32 @@ as0_flush(uint64_t gpu, uint64_t size)
 	return as0_ready();
 }
 
-static uint32_t mali_transcfg = AS_TRANSCFG_VALUE;     /* AS_TRANSCFG in use (step 8b may change it) */
-static uint32_t mali_ptw;                       /* boot-arg mali_ptw: 1 the walk uncached, 2 write-back, 0 step 8b's */
+/*
+ * How the walker reads the tables, and what the MMU is told after entries change: nothing (the walk caches
+ * nothing, and an empty entry is one no TLB keeps), a region locked and flushed (LOCK + FLUSH_PT, as0_flush), or
+ * the address space set up again from the top (UPDATE, which drops all the MMU had of it; with the job lock
+ * held, so the GPU is idle). Taking entries out is never "nothing": the TLB may hold them -- an UPDATE, or the
+ * flush where that is the mode. The Infinix found the region flush not enough on its MT6768 ("a fragment job
+ * faulted on a page of a buffer whose entry was there, written and pushed out to memory") and set up the
+ * address space again instead; this port's faults with the region flush (8 November) look the same.
+ */
+#define AFTER_NOTHING           0
+#define AFTER_FLUSH             1
+#define AFTER_UPDATE            2
+static const struct {
+	uint32_t transcfg;
+	int after;
+	const char *name;
+} walk_modes[] = {
+	{ AS_TRANSCFG_VALUE, AFTER_FLUSH, "uncached with read-allocate, a region flush (this port's through step 8)" },
+	{ AS_TRANSCFG_NC_NO_RA, AFTER_NOTHING, "uncached without read-allocate, nothing told (the Infinix's mali_fastmap)" },
+	{ AS_TRANSCFG_WRITE_BACK, AFTER_UPDATE, "write-back, an UPDATE after (the Infinix's without mali_fastmap)" },
+	{ AS_TRANSCFG_WRITE_BACK, AFTER_FLUSH, "write-back, a region flush after (Linux panfrost's and kbase's)" },
+};
+#define WALK_MODES              (sizeof(walk_modes) / sizeof(walk_modes[0]))
+static unsigned mali_walk;                      /* the mode in use: step 7 and 8 run with 0 */
+static uint32_t mali_transcfg = AS_TRANSCFG_VALUE;     /* AS_TRANSCFG in use: walk_modes[mali_walk]'s */
+static uint32_t mali_walk_arg = 0xff;           /* boot-arg mali_walk=0..3: that mode for step 9, regardless */
 
 /* address space 0 on the tables, as panthor programs one: TRANSTAB, MEMATTR, TRANSCFG, UPDATE, waited for */
 static bool
@@ -1106,17 +1132,39 @@ hakios_mali_map(uint64_t gpu, uint64_t phys)
 	return done;
 }
 
-/* a buffer's entries are all in: the MMU told (as0_flush) */
+/* address space 0 set up again from the top, with the GPU idle (no job runs while mali_job_lock is held) */
+static void
+as0_update_idle(void)
+{
+	lck_mtx_lock(&mali_job_lock);
+	lck_mtx_lock(&mali_lock);
+	if (!as0_update()) {
+		say("mali: address space 0 did not take the UPDATE (status %#x)\n", rd(mali_regs + AS_BASE(0) + AS_STATUS));
+	}
+	lck_mtx_unlock(&mali_lock);
+	lck_mtx_unlock(&mali_job_lock);
+}
+
+/* a buffer's entries are all in: the MMU told, as walk_modes[mali_walk] has it */
 void hakios_mali_mapped(uint64_t gpu, uint64_t size);
 void
 hakios_mali_mapped(uint64_t gpu, uint64_t size)
 {
-	lck_mtx_lock(&mali_lock);
-	if (!as0_flush(gpu, size)) {
-		say("mali: the MMU did not take the flush for %#llx..%#llx (status %#x)\n", gpu, gpu + size,
-		    rd(mali_regs + AS_BASE(0) + AS_STATUS));
+	switch (walk_modes[mali_walk].after) {
+	case AFTER_NOTHING:
+		break;
+	case AFTER_FLUSH:
+		lck_mtx_lock(&mali_lock);
+		if (!as0_flush(gpu, size)) {
+			say("mali: the MMU did not take the flush for %#llx..%#llx (status %#x)\n", gpu, gpu + size,
+			    rd(mali_regs + AS_BASE(0) + AS_STATUS));
+		}
+		lck_mtx_unlock(&mali_lock);
+		break;
+	default:
+		as0_update_idle();
+		break;
 	}
-	lck_mtx_unlock(&mali_lock);
 }
 
 /* the entries of a buffer taken out, and the MMU told (its TLB may hold them) */
@@ -1137,8 +1185,13 @@ hakios_mali_unmap(uint64_t gpu, uint64_t size)
 			pt_set(entry, 0);
 		}
 	}
-	(void)as0_flush(gpu, size);
+	if (walk_modes[mali_walk].after == AFTER_FLUSH) {
+		(void)as0_flush(gpu, size);
+		lck_mtx_unlock(&mali_lock);
+		return;
+	}
 	lck_mtx_unlock(&mali_lock);
+	as0_update_idle();                      /* entries taken out: the TLB may hold them */
 }
 
 /*
@@ -1406,12 +1459,13 @@ mali_status(void)
  * tables elsewhere: L2 index 128 (mali_test's buffer, 0x10000000), L2 129 (the tiler heap, 0x103e5580), L3
  * 224 under L2 199 (the picture, 0x18ee00c0) -- while L3 257 under L2 199 (gl_test's job chain, 0x18f01000)
  * went through. Here step 8's test page, which the GPU writes, is entered anew at those same table positions
- * in a gigabyte of its own (L1 index 1, then 2), late, in a late L2 index of step 7's own table, and as a late
- * page in step 7's last-level table; a WRITE_VALUE job (step 8's) writes a word of it through each, every
- * entry told to the MMU first (as0_flush). All of it twice: with the walker's reads uncached, as so far, and
- * then write-back through the GPU's L2 (PTW_MEMATTR 2), as Linux's panfrost and kbase have it. A failed probe
- * is stopped, the GPU reset and address space 0 set up again, as for a program's. Step 9 gets the walk that
- * wrote more (write-back when as many: theirs); boot-arg mali_ptw=1 uncached, 2 write-back, regardless.
+ * in a gigabyte of its own, at a late L2 index of step 7's own table, and as a late page in step 7's
+ * last-level table; a WRITE_VALUE job (step 8's) writes a word of it through each. Once for every way of
+ * walk_modes, each in a gigabyte of its own (L1 index 1 to 4), the MMU told after each entry as that way has
+ * it. A failed probe is stopped, the GPU reset and address space 0 set up again, as for a program's. Step 9
+ * gets the first way, in the order the Infinix's mali_fastmap, its UPDATE, the region flush with write-back,
+ * this port's so far, that wrote every probe -- or, with none, the one that wrote most; boot-arg
+ * mali_walk=0..3 that way regardless.
  */
 static const struct {
 	uint64_t va;                            /* its place within a round's own gigabyte */
@@ -1424,9 +1478,20 @@ static const struct {
 	{ 0x18f01000, "L2 199, L3 257: gl_test's job chain's place (it went through)" },
 };
 
+/* step 8b, with nothing else running: the MMU told of entries changed at `va`, as `after` has it */
+static void
+probe_tell(int after, uint64_t va)
+{
+	if (after == AFTER_FLUSH) {
+		(void)as0_flush(va, 4096);
+	} else if (after == AFTER_UPDATE) {
+		(void)as0_update();
+	}
+}
+
 /* one probe: the test page entered at `va`, a job writing `value` into its word `word` through it */
 static bool
-mali_probe(uint64_t va, unsigned word, uint32_t value, const char *what)
+mali_probe(int after, uint64_t va, unsigned word, uint32_t value, const char *what)
 {
 	volatile uint32_t *header = (volatile uint32_t *)job_page, *target = (volatile uint32_t *)test_page;
 	vm_offset_t js = mali_regs + JS_BASE(JOB_SLOT), as = mali_regs + AS_BASE(0);
@@ -1436,11 +1501,11 @@ mali_probe(uint64_t va, unsigned word, uint32_t value, const char *what)
 	int missing;
 	bool done, wrote;
 
-	if (!map_page(va, kvtophys((vm_offset_t)test_page)) || !as0_flush(va, 4096)) {
-		say("mali: step 8b: %s at %#llx: not entered (no table memory, or the MMU did not take the flush)\n",
-		    what, va);
+	if (!map_page(va, kvtophys((vm_offset_t)test_page))) {
+		say("mali: step 8b: %s at %#llx: not entered (no table memory)\n", what, va);
 		return false;
 	}
+	probe_tell(after, va);
 	missing = walk_tables(va, walk);
 	target[word] = 0x50524f42;                      /* "PROB": what is there before */
 	to_memory(test_page, 4096);
@@ -1489,54 +1554,66 @@ mali_probe(uint64_t va, unsigned word, uint32_t value, const char *what)
 	say("mali: step 8b: %s at %#llx: %s -- %s in %u us, MMU %#x, fault %#x at %#llx; in memory %#llx %#llx %#llx "
 	    "%#llx%s\n", what, va, wrote ? "WRITTEN" : "not written", done ? "done" : "failed", t, mmu, fault,
 	    fault_address, walk[0], walk[1], walk[2], walk[3], missing == 4 ? "" : " -- NOT ALL THERE");
-	/* the page out of that place again; its tables stay */
+	/* the page out of that place again (an entry taken out is never "nothing"); its tables stay */
 	if ((entry = pt_entry(va, false)) != NULL) {
 		pt_set(entry, 0);
-		(void)as0_flush(va, 4096);
+		probe_tell(after == AFTER_FLUSH ? AFTER_FLUSH : AFTER_UPDATE, va);
 	}
 	return wrote;
 }
 
-/* step 8b: every probe with the walk uncached, then write-back; the better of the two for step 9 */
+/* step 8b: every probe in every way of walk_modes; the way step 9 has */
 static void
 mali_late_probes(void)
 {
-	static const struct {
-		uint32_t transcfg;
-		uint64_t gigabyte;              /* the probes' own, L1 index 1 or 2 */
-		uint64_t own;                   /* a late L2 index of step 7's table, then a late page of its L3 */
-		const char *walk;
-	} rounds[2] = {
-		{ AS_TRANSCFG_VALUE, 1ull << 30, 0x0fe00000, "the walk uncached (PTW_MEMATTR 1)" },
-		{ AS_TRANSCFG_WRITE_BACK, 2ull << 30, 0x0fc00000, "the walk write-back (PTW_MEMATTR 2, panfrost's)" },
-	};
-	unsigned written[2] = { 0, 0 }, of = sizeof(probes) / sizeof(probes[0]) + 2;
+	static const unsigned order[WALK_MODES] = { 1, 2, 3, 0 };  /* the first that writes every probe wins */
+	unsigned written[WALK_MODES], of = sizeof(probes) / sizeof(probes[0]) + 2, best = order[0];
+	bool found = false;
 
-	for (unsigned r = 0; r < 2; r++) {
-		unsigned word = 400 + 10 * r;
-		uint32_t value = 0xb0b00000u | (r << 8);
+	for (unsigned m = 0; m < WALK_MODES; m++) {
+		unsigned word = 400 + 10 * m;
+		uint32_t value = 0xb0b00000u | (m << 8);
+		uint64_t gigabyte = (uint64_t)(m + 1) << 30;            /* L1 index m + 1: tables of its own */
 
-		mali_transcfg = rounds[r].transcfg;
+		written[m] = 0;
+		mali_transcfg = walk_modes[m].transcfg;
 		if (!as0_update()) {
-			say("mali: step 8b: address space 0 did not take %s\n", rounds[r].walk);
+			say("mali: step 8b: way %u: address space 0 did not take transcfg %#x\n", m, mali_transcfg);
 			continue;
 		}
-		say("mali: step 8b: %s, transcfg %#x\n", rounds[r].walk, rd(mali_regs + AS_BASE(0) + AS_TRANSCFG_LO));
+		say("mali: step 8b: way %u: %s, transcfg %#x\n", m, walk_modes[m].name,
+		    rd(mali_regs + AS_BASE(0) + AS_TRANSCFG_LO));
 		for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
-			written[r] += mali_probe(rounds[r].gigabyte + probes[i].va, word++, value++, probes[i].what);
+			written[m] += mali_probe(walk_modes[m].after, gigabyte + probes[i].va, word++, value++,
+			    probes[i].what);
 		}
-		written[r] += mali_probe(rounds[r].own, word++, value++, "a late L2 index of step 7's own table");
-		written[r] += mali_probe(TEST_VA + 0x2000 + 0x1000 * r, word++, value++,
+		/* step 7's own tables: a late L2 index (127 down to 124), a late page of its last level (index 2 up) */
+		written[m] += mali_probe(walk_modes[m].after, 0x0fe00000 - ((uint64_t)m << 21), word++, value++,
+		    "a late L2 index of step 7's own table");
+		written[m] += mali_probe(walk_modes[m].after, TEST_VA + 0x2000 + ((uint64_t)m << 12), word++, value++,
 		    "a late page in step 7's own last-level table");
+		say("mali: step 8b: way %u wrote %u of %u\n", m, written[m], of);
 	}
-	mali_transcfg = mali_ptw == 1 ? AS_TRANSCFG_VALUE : mali_ptw == 2 ? AS_TRANSCFG_WRITE_BACK :
-	    written[0] > written[1] ? AS_TRANSCFG_VALUE : AS_TRANSCFG_WRITE_BACK;
+	for (unsigned k = 0; k < WALK_MODES && !found; k++) {
+		if (written[order[k]] == of) {
+			best = order[k];
+			found = true;
+		}
+	}
+	for (unsigned k = 0; k < WALK_MODES && !found; k++) {
+		if (written[order[k]] > written[best]) {
+			best = order[k];
+		}
+	}
+	mali_walk = mali_walk_arg < WALK_MODES ? mali_walk_arg : best;
+	mali_transcfg = walk_modes[mali_walk].transcfg;
 	if (!as0_update()) {
-		say("mali: step 8b: address space 0 did not take the walk chosen\n");
+		say("mali: step 8b: address space 0 did not take the way chosen\n");
 	}
-	say("mali: step 8b: %u of %u written with the walk uncached, %u of %u write-back: step 9 has it %s%s "
-	    "(transcfg %#x)\n", written[0], of, written[1], of, mali_transcfg == AS_TRANSCFG_VALUE ? "uncached" :
-	    "write-back", mali_ptw != 0 ? " (boot-arg mali_ptw)" : "", rd(mali_regs + AS_BASE(0) + AS_TRANSCFG_LO));
+	say("mali: step 8b: written %u, %u, %u, %u of %u in ways 0..3: step 9 has way %u%s -- %s (transcfg %#x)\n",
+	    written[0], written[1], written[2], written[3], of, mali_walk,
+	    mali_walk_arg < WALK_MODES ? " (boot-arg mali_walk)" : "", walk_modes[mali_walk].name,
+	    rd(mali_regs + AS_BASE(0) + AS_TRANSCFG_LO));
 }
 
 static void
@@ -1685,7 +1762,7 @@ mali_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	say("mali: step 8b: late entries at the places programs' jobs faulted, the walk uncached and write-back\n");
+	say("mali: step 8b: late entries at the places programs' jobs faulted, in four ways of walking and telling\n");
 	mali_late_probes();
 
 	gpu_id = rd(mali_regs + GPU_ID);
@@ -1713,7 +1790,7 @@ hakios_mali_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("mali_flush", &mali_flush_all, sizeof(mali_flush_all));
-	(void)PE_parse_boot_argn("mali_ptw", &mali_ptw, sizeof(mali_ptw));
+	(void)PE_parse_boot_argn("mali_walk", &mali_walk_arg, sizeof(mali_walk_arg));
 	if (kernel_thread_start(mali_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
