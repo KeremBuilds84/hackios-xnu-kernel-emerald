@@ -167,8 +167,14 @@ rd(vm_offset_t address)
 #define AS_TRANSCFG_HI          0x34
 #define AS_COMMAND_UPDATE       1
 #define AS_STATUS_ACTIVE        1
-/* AArch64 4K tables, 48-bit addresses, the walker's reads uncached: this SoC's GPU is not I/O-coherent */
+/*
+ * AArch64 4K tables, 48-bit addresses (INA_BITS 55 - 48), read-allocate; the walker's reads uncached
+ * (PTW_MEMATTR 1) -- or write-back through the GPU's L2 (PTW_MEMATTR 2), which is what Linux's panfrost
+ * (mmu_cfg_init: 0x420001c6 for a GPU that is not I/O-coherent) and kbase (kbase_mmu_hw_configure) give it;
+ * the uncached walk is this port's alone. Step 8b tries both; mali_transcfg is the one in use.
+ */
 #define AS_TRANSCFG_VALUE       (6u | ((55u - 48u) << 6) | (1u << 24) | (1u << 30))
+#define AS_TRANSCFG_WRITE_BACK  (6u | ((55u - 48u) << 6) | (2u << 24) | (1u << 30))
 /*
  * Every attribute index 0x88: "implementation defined" write-back in the GPU's own caches, which is kbase's
  * attribute 0 (AS_MEMATTR_INDEX_DEFAULT) and the one every entry here names; the job's flushes at its start
@@ -614,6 +620,9 @@ as0_flush(uint64_t gpu, uint64_t size)
 	return as0_ready();
 }
 
+static uint32_t mali_transcfg = AS_TRANSCFG_VALUE;     /* AS_TRANSCFG in use (step 8b may change it) */
+static uint32_t mali_ptw;                       /* boot-arg mali_ptw: 1 the walk uncached, 2 write-back, 0 step 8b's */
+
 /* address space 0 on the tables, as panthor programs one: TRANSTAB, MEMATTR, TRANSCFG, UPDATE, waited for */
 static bool
 as0_update(void)
@@ -624,7 +633,7 @@ as0_update(void)
 	wr(as + AS_TRANSTAB_HI, (uint32_t)(pt_top_phys >> 32));
 	wr(as + AS_MEMATTR_LO, AS_MEMATTR_VALUE);
 	wr(as + AS_MEMATTR_HI, AS_MEMATTR_VALUE);
-	wr(as + AS_TRANSCFG_LO, AS_TRANSCFG_VALUE);
+	wr(as + AS_TRANSCFG_LO, mali_transcfg);
 	wr(as + AS_TRANSCFG_HI, 0);
 	wr(as + AS_COMMAND, AS_COMMAND_UPDATE);
 	return mali_wait(mali_regs, AS_BASE(0) + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000);
@@ -722,7 +731,7 @@ mali_job(vm_offset_t mali, uint32_t type, unsigned word, uint32_t value, const c
 	}
 	/* the page is read where the GPU wrote it, not from this processor's cache */
 	for (uintptr_t line = (uintptr_t)test_page; line < (uintptr_t)test_page + 4096; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	to_memory(job_page, 64);
@@ -777,7 +786,7 @@ mali_first_job(vm_offset_t mali)
 		delay(10);
 	}
 	for (uintptr_t line = (uintptr_t)test_page; line < (uintptr_t)test_page + 4096; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	say("mali: the GPU's caches cleaned and invalidated: %s in %u us (GPU_IRQ_RAWSTAT %#x)\n",
@@ -1153,6 +1162,8 @@ walk_tables(uint64_t gpu, uint64_t walk[4])
 	return missing;
 }
 
+static uint32_t jobs_said;                      /* of the first jobs, how many said where their chain is */
+
 static bool mali_power_cores(vm_offset_t mali);
 
 /*
@@ -1171,7 +1182,17 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 
 	lck_mtx_lock(&mali_job_lock);
 	lck_mtx_lock(&mali_lock);
+	if (jobs_said < 24) {
+		/* the first jobs: where each chain is in memory, its page's address with it (8 November: which go) */
+		uint64_t walk[4];
+		int missing = walk_tables(chain, walk);
+
+		jobs_said++;
+		say("mali: job %u: chain %#llx on slot %u; in memory %#llx %#llx %#llx %#llx%s\n", jobs_said, chain, slot,
+		    walk[0], walk[1], walk[2], walk[3], missing == 4 ? "" : " -- NOT ALL THERE");
+	}
 	wr(mali_regs + JOB_IRQ_CLEAR, (1u << slot) | (1u << (slot + 16)));
+	wr(mali_regs + MMU_IRQ_CLEAR, 1);               /* no fault of before to end wait_job at once */
 	wr(mali_regs + js + JS_HEAD_NEXT_LO, (uint32_t)chain);
 	wr(mali_regs + js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
 	wr(mali_regs + js + JS_AFFINITY_NEXT_LO, shader_mask);
@@ -1208,6 +1229,10 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 			    missing == 0 ? "level 0 missing in memory" : missing == 1 ? "level 1 missing in memory" :
 			    missing == 2 ? "level 2 missing in memory" : "level 3 missing in memory",
 			    last_failure.fault & 7, pt_bad_writes);
+			/* and what address space 0 is set to at the fault: ours, unless something reset the GPU */
+			say("mali:   address space 0 at the fault: transtab %#x%08x (ours %#llx), transcfg %#x (ours %#x)\n",
+			    rd(mali_regs + AS_BASE(0) + AS_TRANSTAB_HI), rd(mali_regs + AS_BASE(0) + AS_TRANSTAB_LO),
+			    pt_top_phys, rd(mali_regs + AS_BASE(0) + AS_TRANSCFG_LO), mali_transcfg);
 		}
 		if (!(raw & (1u << (slot + 16)))) {
 			wr(mali_regs + js + JS_COMMAND, JS_COMMAND_HARD_STOP);
@@ -1374,6 +1399,146 @@ mali_status(void)
 	}
 }
 
+/*
+ * Step 8b: entries written now, with the address space long in use -- as every buffer of a program's is. On 8
+ * November, with the tables uncached, programs' jobs faulted at levels 2 and 3 on entries memory held (every
+ * level there, walked where the walker reads), at the same GPU addresses as on the boots before with the
+ * tables elsewhere: L2 index 128 (mali_test's buffer, 0x10000000), L2 129 (the tiler heap, 0x103e5580), L3
+ * 224 under L2 199 (the picture, 0x18ee00c0) -- while L3 257 under L2 199 (gl_test's job chain, 0x18f01000)
+ * went through. Here step 8's test page, which the GPU writes, is entered anew at those same table positions
+ * in a gigabyte of its own (L1 index 1, then 2), late, in a late L2 index of step 7's own table, and as a late
+ * page in step 7's last-level table; a WRITE_VALUE job (step 8's) writes a word of it through each, every
+ * entry told to the MMU first (as0_flush). All of it twice: with the walker's reads uncached, as so far, and
+ * then write-back through the GPU's L2 (PTW_MEMATTR 2), as Linux's panfrost and kbase have it. A failed probe
+ * is stopped, the GPU reset and address space 0 set up again, as for a program's. Step 9 gets the walk that
+ * wrote more (write-back when as many: theirs); boot-arg mali_ptw=1 uncached, 2 write-back, regardless.
+ */
+static const struct {
+	uint64_t va;                            /* its place within a round's own gigabyte */
+	const char *what;
+} probes[] = {
+	{ 0x01200000, "L2 9, a new last-level table" },
+	{ 0x10000000, "L2 128, a new last-level table: mali_test's buffer's place" },
+	{ 0x103e5000, "L2 129, L3 485: the tiler heap's fault's place" },
+	{ 0x18ee0000, "L2 199, L3 224: the picture's fault's place" },
+	{ 0x18f01000, "L2 199, L3 257: gl_test's job chain's place (it went through)" },
+};
+
+/* one probe: the test page entered at `va`, a job writing `value` into its word `word` through it */
+static bool
+mali_probe(uint64_t va, unsigned word, uint32_t value, const char *what)
+{
+	volatile uint32_t *header = (volatile uint32_t *)job_page, *target = (volatile uint32_t *)test_page;
+	vm_offset_t js = mali_regs + JS_BASE(JOB_SLOT), as = mali_regs + AS_BASE(0);
+	uint32_t raw = 0, mmu = 0, fault = 0;
+	uint64_t fault_address, walk[4], *entry;
+	unsigned t;
+	int missing;
+	bool done, wrote;
+
+	if (!map_page(va, kvtophys((vm_offset_t)test_page)) || !as0_flush(va, 4096)) {
+		say("mali: step 8b: %s at %#llx: not entered (no table memory, or the MMU did not take the flush)\n",
+		    what, va);
+		return false;
+	}
+	missing = walk_tables(va, walk);
+	target[word] = 0x50524f42;                      /* "PROB": what is there before */
+	to_memory(test_page, 4096);
+	memset((void *)job_page, 0, 4096);
+	header[4] = (JOB_TYPE_WRITE_VALUE << 1) | (1u << 16);
+	job_page[4] = va + 4 * word;
+	header[10] = WRITE_VALUE_IMMEDIATE32;
+	job_page[6] = value;
+	to_memory(job_page, 4096);
+	wr(mali_regs + JOB_IRQ_CLEAR, 0xffffffff);
+	wr(mali_regs + MMU_IRQ_CLEAR, 0xffffffff);
+	wr(js + JS_HEAD_NEXT_LO, (uint32_t)JOB_VA);
+	wr(js + JS_HEAD_NEXT_HI, (uint32_t)(JOB_VA >> 32));
+	wr(js + JS_AFFINITY_NEXT_LO, rd(mali_regs + SHADER_PRESENT_LO));
+	wr(js + JS_AFFINITY_NEXT_HI, 0);
+	wr(js + JS_CONFIG_NEXT, JS_CONFIG_VALUE);
+	wr(js + JS_COMMAND_NEXT, JS_COMMAND_START);
+	for (t = 0; t < 100000; t += 10) {
+		raw = rd(mali_regs + JOB_IRQ_RAWSTAT);
+		mmu = rd(mali_regs + MMU_IRQ_RAWSTAT);
+		if ((raw & ((1u << JOB_SLOT) | (1u << (16 + JOB_SLOT)))) || (mmu & 1)) {
+			break;
+		}
+		delay(10);
+	}
+	fault = rd(as + AS_FAULTSTATUS);
+	fault_address = rd(as + AS_FAULTADDRESS_LO) | ((uint64_t)rd(as + AS_FAULTADDRESS_HI) << 32);
+	done = (raw & (1u << JOB_SLOT)) != 0;
+	if (!done) {
+		if (!(raw & (1u << (16 + JOB_SLOT)))) {
+			wr(js + JS_COMMAND, JS_COMMAND_HARD_STOP);
+			delay(1000);
+		}
+		if (!mali_power_cores(mali_regs) || !as0_update()) {
+			say("mali: step 8b: the GPU did not come back after the probe\n");
+		}
+	}
+	wr(mali_regs + JOB_IRQ_CLEAR, 0xffffffff);
+	wr(mali_regs + MMU_IRQ_CLEAR, 0xffffffff);
+	/* the word read where the GPU wrote it */
+	for (uintptr_t line = (uintptr_t)test_page; line < (uintptr_t)test_page + 4096; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wrote = target[word] == value;
+	say("mali: step 8b: %s at %#llx: %s -- %s in %u us, MMU %#x, fault %#x at %#llx; in memory %#llx %#llx %#llx "
+	    "%#llx%s\n", what, va, wrote ? "WRITTEN" : "not written", done ? "done" : "failed", t, mmu, fault,
+	    fault_address, walk[0], walk[1], walk[2], walk[3], missing == 4 ? "" : " -- NOT ALL THERE");
+	/* the page out of that place again; its tables stay */
+	if ((entry = pt_entry(va, false)) != NULL) {
+		pt_set(entry, 0);
+		(void)as0_flush(va, 4096);
+	}
+	return wrote;
+}
+
+/* step 8b: every probe with the walk uncached, then write-back; the better of the two for step 9 */
+static void
+mali_late_probes(void)
+{
+	static const struct {
+		uint32_t transcfg;
+		uint64_t gigabyte;              /* the probes' own, L1 index 1 or 2 */
+		uint64_t own;                   /* a late L2 index of step 7's table, then a late page of its L3 */
+		const char *walk;
+	} rounds[2] = {
+		{ AS_TRANSCFG_VALUE, 1ull << 30, 0x0fe00000, "the walk uncached (PTW_MEMATTR 1)" },
+		{ AS_TRANSCFG_WRITE_BACK, 2ull << 30, 0x0fc00000, "the walk write-back (PTW_MEMATTR 2, panfrost's)" },
+	};
+	unsigned written[2] = { 0, 0 }, of = sizeof(probes) / sizeof(probes[0]) + 2;
+
+	for (unsigned r = 0; r < 2; r++) {
+		unsigned word = 400 + 10 * r;
+		uint32_t value = 0xb0b00000u | (r << 8);
+
+		mali_transcfg = rounds[r].transcfg;
+		if (!as0_update()) {
+			say("mali: step 8b: address space 0 did not take %s\n", rounds[r].walk);
+			continue;
+		}
+		say("mali: step 8b: %s, transcfg %#x\n", rounds[r].walk, rd(mali_regs + AS_BASE(0) + AS_TRANSCFG_LO));
+		for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+			written[r] += mali_probe(rounds[r].gigabyte + probes[i].va, word++, value++, probes[i].what);
+		}
+		written[r] += mali_probe(rounds[r].own, word++, value++, "a late L2 index of step 7's own table");
+		written[r] += mali_probe(TEST_VA + 0x2000 + 0x1000 * r, word++, value++,
+		    "a late page in step 7's own last-level table");
+	}
+	mali_transcfg = mali_ptw == 1 ? AS_TRANSCFG_VALUE : mali_ptw == 2 ? AS_TRANSCFG_WRITE_BACK :
+	    written[0] > written[1] ? AS_TRANSCFG_VALUE : AS_TRANSCFG_WRITE_BACK;
+	if (!as0_update()) {
+		say("mali: step 8b: address space 0 did not take the walk chosen\n");
+	}
+	say("mali: step 8b: %u of %u written with the walk uncached, %u of %u write-back: step 9 has it %s%s "
+	    "(transcfg %#x)\n", written[0], of, written[1], of, mali_transcfg == AS_TRANSCFG_VALUE ? "uncached" :
+	    "write-back", mali_ptw != 0 ? " (boot-arg mali_ptw)" : "", rd(mali_regs + AS_BASE(0) + AS_TRANSCFG_LO));
+}
+
 static void
 mali_thread(void *parameter, __unused wait_result_t result)
 {
@@ -1520,6 +1685,9 @@ mali_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
+	say("mali: step 8b: late entries at the places programs' jobs faulted, the walk uncached and write-back\n");
+	mali_late_probes();
+
 	gpu_id = rd(mali_regs + GPU_ID);
 	shader_mask = rd(mali_regs + SHADER_PRESENT_LO);
 	reached = 9;
@@ -1545,6 +1713,7 @@ hakios_mali_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("mali_flush", &mali_flush_all, sizeof(mali_flush_all));
+	(void)PE_parse_boot_argn("mali_ptw", &mali_ptw, sizeof(mali_ptw));
 	if (kernel_thread_start(mali_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
