@@ -456,6 +456,34 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 17: {                              /* the noise: RSSI's form (apple80211_noise_data) */
+		/*
+		 * Nothing here measures the noise: -95 dBm is the usual floor of a 20 MHz channel, said so that what
+		 * asks has a signal-to-noise ratio to work with (11 November: the status bar's Wi-Fi sign stayed at its
+		 * lowest with this refused; whether this is why is to be seen on the phone).
+		 */
+		struct {
+			uint32_t version, radios, unit;
+			int32_t each[4], all, each_ext[4], all_ext;
+		} answer = { .version = 1, .radios = 1, .each = { -95 }, .all = -95, .each_ext = { -95 }, .all_ext = -95 };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 106: {                             /* RSSI_BOUNDS: its form is not known here -- what wifid hands in, said once */
+		static bool said_bounds;
+		uint8_t in[16] = { 0 };
+
+		if (!said_bounds && request->req_data != USER_ADDR_NULL && request->req_len >= sizeof(in) &&
+		    copyin(request->req_data, in, sizeof(in)) == 0) {
+			said_bounds = true;
+			kept("apple80211: RSSI_BOUNDS (106) comes in as %02x %02x %02x %02x  %02x %02x %02x %02x  %02x %02x %02x "
+			    "%02x  %02x %02x %02x %02x\n", in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], in[8], in[9],
+			    in[10], in[11], in[12], in[13], in[14], in[15]);
+		}
+		error = EOPNOTSUPP;
+		break;
+	}
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
