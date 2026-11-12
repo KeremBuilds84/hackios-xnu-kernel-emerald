@@ -66,6 +66,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);
 extern void loader_log_putc(char c);
+extern void loader_log_line(const char *line);        /* a whole line under the log's lock: not mixed with another core's */
 extern bool hakios_mtk_pmic_read(uint32_t address, uint16_t *value);
 extern bool hakios_mtk_pmic_write(uint32_t address, uint16_t value);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -82,9 +83,7 @@ say(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
+	loader_log_line(line);
 	return printf("%s", line);
 }
 

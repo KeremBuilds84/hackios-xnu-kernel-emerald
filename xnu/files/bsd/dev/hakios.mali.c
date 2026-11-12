@@ -52,6 +52,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
+extern void loader_log_line(const char *line);        /* a whole line under the log's lock: not mixed with another core's */
 extern bool hakios_mtk_pmic_read(uint32_t address, uint16_t *value);
 extern kern_return_t thread_terminate(thread_t thread);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -71,9 +72,7 @@ say(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
+	loader_log_line(line);
 	return printf("%s", line);
 }
 

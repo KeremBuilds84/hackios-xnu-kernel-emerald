@@ -43,7 +43,7 @@
 #include <sys/hakios.sta.h>
 
 /* into the loader's log too (what "fastboot oem log" fetches): after boot printf reaches os_log only */
-extern void loader_log_putc(char c) __attribute__((weak));
+extern void loader_log_line(const char *line) __attribute__((weak));   /* a whole line under the log's lock */
 
 static void
 kept(const char *format, ...) __printflike(1, 2);
@@ -57,10 +57,8 @@ kept(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	if (loader_log_putc != NULL) {
-		for (const char *c = line; *c != 0; c++) {
-			loader_log_putc(*c);
-		}
+	if (loader_log_line != NULL) {
+		loader_log_line(line);
 	}
 	printf("%s", line);
 }
