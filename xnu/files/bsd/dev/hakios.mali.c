@@ -1462,8 +1462,8 @@ mali_status(void)
  * last-level table; a WRITE_VALUE job (step 8's) writes a word of it through each. Once for every way of
  * walk_modes, each in a gigabyte of its own (L1 index 1 to 4), the MMU told after each entry as that way has
  * it. A failed probe is stopped, the GPU reset and address space 0 set up again, as for a program's. Step 9
- * gets the first way, in the order the Infinix's mali_fastmap, its UPDATE, the region flush with write-back,
- * this port's so far, that wrote every probe -- or, with none, the one that wrote most; boot-arg
+ * gets the first way, in the order the region flush with write-back, the Infinix's UPDATE, its
+ * mali_fastmap, this port's through step 8, that wrote every probe -- or, with none, the one that wrote most; boot-arg
  * mali_walk=0..3 that way regardless.
  */
 static const struct {
@@ -1565,7 +1565,12 @@ mali_probe(int after, uint64_t va, unsigned word, uint32_t value, const char *wh
 static void
 mali_late_probes(void)
 {
-	static const unsigned order[WALK_MODES] = { 1, 2, 3, 0 };  /* the first that writes every probe wins */
+	/*
+	 * The first that writes every probe wins. 13 November: ways 2 and 3 wrote all seven, 0 and 1 four (the
+	 * uncached walk was what failed), and with way 2 CoreAnimation drew on the Mali; 3 goes first now, as its
+	 * region flush does not wait for the GPU to be idle as an UPDATE does at every buffer entered.
+	 */
+	static const unsigned order[WALK_MODES] = { 3, 2, 1, 0 };
 	unsigned written[WALK_MODES], of = sizeof(probes) / sizeof(probes[0]) + 2, best = order[0];
 	bool found = false;
 

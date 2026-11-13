@@ -656,6 +656,10 @@ gpu_draws(void)
 		}
 	}
 	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+	if (gpu == 0) {
+		/* a Mali, kept by the kernel with boot-arg mali=9 (emerald's), as opengl_es() in inject.c asks */
+		gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));
+	}
 	if (gpu != 0) {
 		IOObjectRelease(gpu);
 	}
