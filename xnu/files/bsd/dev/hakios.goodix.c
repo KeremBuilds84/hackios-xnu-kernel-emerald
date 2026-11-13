@@ -18,8 +18,8 @@
  *   chip     Goodix: find where it keeps the touch report, then read it when the IRQ line signals;
  *            FocalTech: read the report at register 0x01 with FTS 5.x SPI framing (cmd 0xC1 for
  *            read, 0xC0 for write, two-byte CRC-16/Kermit)
- * No interrupt is used: a thread looks at the interrupt line 125 times a second (boot-arg
- * touch_poll_us=N: every N microseconds instead of 8000). With touch_lat=1 a line for every report
+ * No interrupt is used: a thread looks at the interrupt line 125 times a second, 500 on emerald (boot-arg
+ * touch_poll_us=N: every N microseconds instead of 8000, or 2000 on emerald). With touch_lat=1 a line for every report
  * read ("tl: c before US seen US read US": the look before, the look that found the line low, the
  * report read), for measuring how long a touch takes to show (tools/latency.py).
  *
@@ -985,7 +985,19 @@ goodix_poll(void)
 #define FOCALTECH_CHIP_ID_L         0x9f
 #define FOCALTECH_TOUCH_DATA        0x01		/* the touch report lives at this address */
 #define FOCALTECH_MAX_TOUCHES       10
-#define FOCALTECH_TOUCH_REPORT_LEN  (4 + 6 * FOCALTECH_MAX_TOUCHES)   /* emerald's has 2 more bytes in front */
+/*
+ * redwood (FT3680): two bytes of header and 6 a finger. emerald's chip reports in FocalTech's second layout
+ * (focaltech_core.c FTS_ONE_TCH_LEN_V2): four bytes of header (gesture, count, ff ff) and 8 a finger -- the
+ * six of the first layout and then the contact's major and minor axes. Its one-finger reports show it:
+ * "00 21 | ff ff | 82 26 09 3a 74 0b 16 21 | ff ...": the finger, then 16 21, then the next slot, empty. Read
+ * with a stride of 6, the second finger's slot began at "16 21", its id came from the second finger's first
+ * byte, and a second finger was never a second finger (13 November: no multi-touch).
+ */
+#define FOCALTECH_STRIDE_V1         6
+#define FOCALTECH_STRIDE_V2         8
+#define FOCALTECH_REPORT_LEN_V1     (2 + FOCALTECH_STRIDE_V1 * FOCALTECH_MAX_TOUCHES)
+#define FOCALTECH_REPORT_LEN_V2     (4 + FOCALTECH_STRIDE_V2 * FOCALTECH_MAX_TOUCHES)
+#define FOCALTECH_TOUCH_REPORT_LEN  FOCALTECH_REPORT_LEN_V2
 #define FOCALTECH_MAX_TRANSFER      (7 + FOCALTECH_TOUCH_REPORT_LEN + 2)
 
 static uint8_t focaltech_tx[FOCALTECH_MAX_TRANSFER], focaltech_rx[FOCALTECH_MAX_TRANSFER];
@@ -1353,13 +1365,13 @@ focaltech_report(const uint8_t *report)
 		focaltech_contact[i].seen = false;
 	}
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
-		/* emerald: two more bytes (ff ff) before the first finger: gesture, count, ff, ff, then 6 a finger */
-		const uint8_t *touch = report + (mtk ? 4 : 2) + 6 * i;
+		/* emerald: gesture, count, ff, ff, then 8 a finger; redwood: gesture, count, then 6 a finger */
+		const uint8_t *touch = mtk ? report + 4 + FOCALTECH_STRIDE_V2 * i : report + 2 + FOCALTECH_STRIDE_V1 * i;
 		uint32_t id = (touch[2] >> 4) & 0x0f;
 		uint32_t event, x, y;
 
 		if (id >= FOCALTECH_MAX_TOUCHES) {
-			break;			/* no more valid slots in this report */
+			continue;		/* an empty slot (ff); the vendor driver goes on to the next, so do we */
 		}
 		event = (touch[0] >> 6) & 0x3;
 		if (mtk) {
@@ -1396,7 +1408,7 @@ focaltech_poll(void)
 
 	seen.polls++;
 	/* redwood's FT3680 report is two bytes shorter: read only what it has */
-	if (!focaltech_read(FOCALTECH_TOUCH_DATA, report, mtk ? sizeof(report) : sizeof(report) - 2)) {
+	if (!focaltech_read(FOCALTECH_TOUCH_DATA, report, mtk ? FOCALTECH_REPORT_LEN_V2 : FOCALTECH_REPORT_LEN_V1)) {
 		seen.bad++;
 		if (bad++ < 8) {
 			say("focaltech: SPI read failed for touch report\n");
@@ -1420,17 +1432,27 @@ focaltech_poll(void)
 			raw_arg = true;
 			PE_parse_boot_argn("touch_raw", &raw_limit, sizeof(raw_limit));
 		}
-		for (uint32_t i = 0; i < 2 + 12; i++) {
+		for (uint32_t i = 0; i < (mtk ? 4u + 16u : 2u + 12u); i++) {
 			idle &= report[i] == 0 || report[i] == 0xff;
 		}
 		if (memcmp(report, previous, sizeof(previous)) != 0) {
 			memcpy(previous, report, sizeof(previous));
 			if (!idle && raw_shown < raw_limit) {
-				const uint8_t *t = report + 2;
-
 				raw_shown++;
-				say("focaltech: raw %02x %02x | %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
-				    report[0], report[1], t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11]);
+				if (mtk) {
+					/* the header and the first two fingers' slots, 8 bytes each */
+					const uint8_t *a = report + 4, *b = report + 12;
+
+					say("focaltech: raw %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x | "
+					    "%02x %02x %02x %02x %02x %02x %02x %02x\n", report[0], report[1], report[2], report[3],
+					    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+				} else {
+					const uint8_t *t = report + 2;
+
+					say("focaltech: raw %02x %02x | %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
+					    report[0], report[1], t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10],
+					    t[11]);
+				}
 			}
 		}
 	}
@@ -1742,19 +1764,47 @@ micros_now(void)
 	return ns / 1000;
 }
 
+/* Is a finger down, by the last report read? */
+static bool
+any_finger_down(void)
+{
+	if (touch_chip == TOUCH_FOCALTECH) {
+		for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+			if (focaltech_contact[i].down) {
+				return true;
+			}
+		}
+		return false;
+	}
+	for (uint32_t i = 0; i < GOODIX_MAX_TOUCHES; i++) {
+		if (contact[i].down) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	unsigned idle = 0, idle_looks;
-	uint32_t poll_us = 8000, latency = 0, reads = 0;
+	unsigned idle = 0, idle_looks, down_looks;
+	/*
+	 * emerald looks at the line every 2 ms, not 8: the chip reports about 120 times a second, so at 8 ms a
+	 * report waited up to a whole frame before it was read, and a short pulse of the line could be missed
+	 * altogether -- the touch then waited for the 80 ms look below (13 November: "touch biraz gecikmeli").
+	 * A look is one GPIO read; the report is read only when the line says there is one.
+	 */
+	uint32_t poll_us = mtk ? 2000 : 8000, latency = 0, reads = 0;
 	uint64_t before = 0, reading = 0;
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
 	if (poll_us < 250 || poll_us > 100000) {
-		poll_us = 8000;
+		poll_us = mtk ? 2000 : 8000;
 	}
 	idle_looks = 80000 / poll_us;   /* a report read every 80 ms even with the line high, in case it is missed */
+	/* with a finger down, every 8 ms at the least: a missed pulse costs a move one frame, not 80 ms */
+	down_looks = poll_us >= 8000 ? 1 : 8000 / poll_us;
 
 	if (mtk) {
 		if (!mtk_bring_up()) {
@@ -1801,7 +1851,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (++idle >= idle_looks) {
+		} else if (++idle >= (any_finger_down() ? down_looks : idle_looks)) {
 			idle = 0;
 			chip_poll();
 			reads++;
