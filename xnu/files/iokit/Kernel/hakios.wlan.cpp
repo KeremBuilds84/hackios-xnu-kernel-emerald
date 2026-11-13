@@ -135,3 +135,6 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 	}
 	controller->release();
 }
+
+/* emerald's Bluetooth registry service (bsd/dev/hakios.bt.c): built here, see the top of that file */
+#include "hakios.bluetooth.cpp"

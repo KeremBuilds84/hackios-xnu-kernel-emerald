@@ -880,18 +880,30 @@ stp_crc16(const uint8_t *bytes, unsigned length)
 }
 
 /*
- * One STP frame of WMT's (task 4): 0x80 + seq << 3 (+ ack in full mode), the task << 4 + the length's high bits,
- * its low byte, and 0 -- or in full mode the sum of those three; the payload; its CRC-16 (00 00 in mandatory mode)
+ * One STP frame: 0x80 + seq << 3 (+ ack in full mode), the task << 4 + the length's high bits, its low byte, and 0
+ * -- or in full mode the sum of those three; the payload; its CRC-16 (00 00 in mandatory mode). The task is STP's
+ * channel (stp_exp.h): 4 WMT, 0 Bluetooth (BT_TASK_INDX). Only one thread at a time sends: connsys_thread, and
+ * after it the Bluetooth bridge (hakios.bt.c), which it becomes.
  */
-static void
-stp_send(const uint8_t *payload, unsigned length)
-{
-	uint8_t frame[4 + 64 + 2];
-	uint16_t crc = stp_full ? stp_crc16(payload, length) : 0;
+#define STP_TASK_BT             0
+#define STP_TASK_WMT            4
+#define STP_PAYLOAD_MAX         1100            /* an ACL packet of 1021 bytes and its headers */
 
+static void
+stp_send_task(unsigned task, const uint8_t *payload, unsigned length)
+{
+	static uint8_t frame[4 + STP_PAYLOAD_MAX + 2];
+	uint16_t crc;
+
+	if (length > STP_PAYLOAD_MAX) {
+		say("connsys: an STP frame of %u bytes on channel %u is longer than %u: not sent\n", length, task,
+		    STP_PAYLOAD_MAX);
+		return;
+	}
+	crc = stp_full ? stp_crc16(payload, length) : 0;
 	/* (in mandatory mode stp_core.c's txseq never moves: every frame is sequence 0) */
 	frame[0] = (uint8_t)(0x80 | ((stp_full ? stp_seq : 0) << 3) | (stp_full ? stp_ack : 0));
-	frame[1] = (uint8_t)((4 << 4) | ((length >> 8) & 0xf));
+	frame[1] = (uint8_t)((task << 4) | ((length >> 8) & 0xf));
 	frame[2] = (uint8_t)length;
 	frame[3] = stp_full ? (uint8_t)(frame[0] + frame[1] + frame[2]) : 0;
 	memcpy(frame + 4, payload, length);
@@ -903,6 +915,30 @@ stp_send(const uint8_t *payload, unsigned length)
 	}
 }
 
+static void
+stp_send(const uint8_t *payload, unsigned length)
+{
+	stp_send_task(STP_TASK_WMT, payload, length);
+}
+
+/* a note added to a line being said, never past its end */
+static void
+stp_heard(char *heard, size_t heard_room, const char *format, ...) __printflike(3, 4);
+
+static void
+stp_heard(char *heard, size_t heard_room, const char *format, ...)
+{
+	size_t used = strlen(heard);
+	va_list list;
+
+	if (used + 1 >= heard_room) {
+		return;
+	}
+	va_start(list, format);
+	vsnprintf(heard + used, heard_room - used, format, list);
+	va_end(list);
+}
+
 /*
  * The next frame with a payload (CONNSYS's header-only acks noted and skipped); its payload's length, or -1.
  * In full mode a frame with a payload is answered with a header-only one carrying the ack -- and the ack is the
@@ -912,20 +948,29 @@ stp_send(const uint8_t *payload, unsigned length)
  * calibration took long enough for its timer, sent its resync (7f 7f 7f 7f) and the oldest of them again.
  * A frame that is not the one expected (sent again) is acknowledged again and skipped.
  */
+/*
+ * The next frame with a payload on STP's channel `task` (CONNSYS's header-only acks, and frames of the other
+ * channels, noted and skipped -- acknowledged all the same, or CONNSYS sends them again); its payload's length, or
+ * -1 when no frame begins within first_ms. In full mode a frame with a payload is answered with a header-only one
+ * carrying the ack -- and the ack is the SEQUENCE NUMBER OF THE FRAME RECEIVED, not the next one (stp_core.c:
+ * stp_process_packet sets sequence.txack = parser.seq, stp_send_ack sends it; txack starts at 7). An ack one
+ * ahead, as it was here first (and in the Infinix's port), acknowledges nothing: CONNSYS kept its frames, and when
+ * the RF calibration took long enough for its timer, sent its resync (7f 7f 7f 7f) and the oldest of them again.
+ * A frame that is not the one expected (sent again) is acknowledged again and skipped. A payload longer than
+ * `room` is cut to it (said).
+ */
 static int
-stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
+stp_receive_task(unsigned task, uint8_t *payload, unsigned room, char *heard, size_t heard_room, unsigned first_ms)
 {
-	size_t used = strlen(heard);
-
 	for (;;) {
-		int b0 = connsys_btif_byte(stp_wait_ms), b1, b2, b3;
-		unsigned length;
+		int b0 = connsys_btif_byte(first_ms), b1, b2, b3;
+		unsigned length, channel;
 
 		if (b0 < 0) {
 			return -1;
 		}
 		if (b0 == 0x7f) {
-			used += (size_t)snprintf(heard + used, heard_room - used, " [resync]");
+			stp_heard(heard, heard_room, " [resync]");
 			while ((b0 = connsys_btif_byte(5)) == 0x7f) {
 			}
 			if (b0 < 0) {
@@ -933,15 +978,16 @@ stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 			}
 		}
 		if (b0 == 0x55 || !(b0 & 0x80) || (b0 & 0x40)) {
-			used += (size_t)snprintf(heard + used, heard_room - used, " ?%02x", b0);
+			stp_heard(heard, heard_room, " ?%02x", b0);
 			continue;
 		}
 		if ((b1 = connsys_btif_byte(50)) < 0 || (b2 = connsys_btif_byte(50)) < 0 || (b3 = connsys_btif_byte(50)) < 0) {
 			return -1;
 		}
 		length = ((unsigned)(b1 & 0xf) << 8) | (unsigned)b2;
+		channel = ((unsigned)b1 >> 4) & 7;
 		if (length == 0) {
-			used += (size_t)snprintf(heard + used, heard_room - used, " [ack %u]", b0 & 7);
+			stp_heard(heard, heard_room, " [ack %u]", b0 & 7);
 			continue;
 		}
 		for (unsigned i = 0; i < length + 2; i++) {
@@ -968,12 +1014,25 @@ stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
 			ack[3] = ack[0];
 			connsys_btif_send(ack, 4);
 			if (again) {
-				used += (size_t)snprintf(heard + used, heard_room - used, " [seq %u again, skipped]", seq);
+				stp_heard(heard, heard_room, " [seq %u again, skipped]", seq);
 				continue;
 			}
 		}
+		if (channel != task) {
+			stp_heard(heard, heard_room, " [channel %u, %u bytes, not this one's]", channel, length);
+			continue;
+		}
+		if (length > room) {
+			stp_heard(heard, heard_room, " [%u bytes, cut to %u]", length, room);
+		}
 		return (int)(length < room ? length : room);
 	}
+}
+
+static int
+stp_receive(uint8_t *payload, unsigned room, char *heard, size_t heard_room)
+{
+	return stp_receive_task(STP_TASK_WMT, payload, room, heard, heard_room, stp_wait_ms);
 }
 
 /* a WMT command and its event, said; true if the event begins as WMT expects it */
@@ -982,6 +1041,7 @@ static uint8_t wmt_last[40];
 static int wmt_last_length = -1;
 
 static bool wmt_first_done;                     /* the first command of this power-on was sent */
+static bool connsys_wmt_up;                     /* WMT's power-on (step 7) done: Bluetooth's function can be asked for */
 
 static bool
 wmt_command(const char *what, const uint8_t *command, unsigned length, const uint8_t *expected, unsigned expected_length)
@@ -3327,6 +3387,7 @@ connsys_wmt(uint32_t steps)
 	say("connsys: step 6: STP in its full mode, as on Android: the WMT channel works\n");
 	if (steps >= 7) {
 		connsys_wmt_init();
+		connsys_wmt_up = true;
 		if (steps >= 8 && wmt_last_length >= 6 && wmt_last[4] == 0x00 && wmt_last[5] == 0x01) {
 			wifi_steps = steps;
 			connsys_wifi();
@@ -3334,6 +3395,8 @@ connsys_wmt(uint32_t steps)
 	}
 	return true;
 }
+
+static void hakios_bt_run(void);
 
 static void
 connsys_thread(void *parameter, __unused wait_result_t result)
@@ -3419,6 +3482,22 @@ connsys_thread(void *parameter, __unused wait_result_t result)
 		if (!connsys_power_on(spm)) {
 			say("connsys: stopping: the power-on did not end as it should\n");
 			break;
+		}
+	}
+	{
+		/*
+		 * Bluetooth (boot-arg connsys_bt=1; hakios.bt.c), once WMT's power-on is done: its function on and its controller
+		 * given to bluetoothd. It is on the same STP channel as WMT, so it is this thread that does it, Wi-Fi's own part
+		 * being done (the WFDMA is not STP's): if Bluetooth comes up, this thread is its bridge from then on.
+		 */
+		uint32_t bt = 0;
+
+		if (PE_parse_boot_argn("connsys_bt", &bt, sizeof(bt)) && bt != 0) {
+			if (connsys_wmt_up) {
+				hakios_bt_run();
+			} else {
+				say("connsys: connsys_bt=%u, but WMT's power-on was not done (connsys=7 at least): no Bluetooth\n", bt);
+			}
 		}
 	}
 	say("connsys: stopping (connsys=%u)\n", steps);
@@ -3585,6 +3664,9 @@ hakios_connsys_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+/* Bluetooth (connsys_bt=1): built here, with this file's STP */
+#include "hakios.bt.c"
 
 /* the arithmetic of WPA2 (wifi/lx/src/lx_wpa.c, copied beside this file by devices/emerald/build.sh) */
 #ifndef _KERNEL

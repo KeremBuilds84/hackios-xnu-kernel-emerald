@@ -11,6 +11,7 @@
 #                      JOBS="..."   labels of the stock iOS launchd jobs to load (default: IOS_JOBS)
 #                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
 #                      WIFID=0      without wifid, iOS's Wi-Fi daemon, which is in by default (see below)
+#                      BT=1         with bluetoothd and BlueTool (emerald, the kernel's connsys_bt=1; see below)
 #                      OSLOG="..."  labels of the jobs whose os_log output goes to the console ("all": every
 #                                   one of JOBS; default: only the window server, which says little)
 #                      INJECT="..." the programs started with a library of ours, "LIBRARY NAME..." per line
@@ -122,6 +123,12 @@ IOS_JOBS=${JOBS-"
 # (Count a QEMU run log with its duplicate lines removed: run-ios.sh prints launchd's log twice.)
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
+# BT=1: iOS's Bluetooth daemon and BlueTool, for emerald's controller (the kernel's connsys_bt=1, bsd/dev/hakios.bt.c,
+# gives bluetoothd the kernel control com.apple.uart.sk.bluetooth and the Skywalk pipe behind it). NOT FINISHED: BlueTool
+# runs a Broadcom boot script that has no chip to talk to here, and the Infinix's port answers bluetoothd's "boot" and
+# "init" from inside BlueTool instead; until that is done here, this is for seeing how far bluetoothd gets (the kernel
+# log's "bt: control connected by bluetoothd"). Named jobs pass mkjobs.py's DENY, which keeps them out otherwise.
+[ -n "$BT" ] && IOS_JOBS="$IOS_JOBS com.apple.bluetoothd com.apple.BlueTool"
 # The programs (file names) started with a library of ours inside them: "LIBRARY NAME..." per line
 # (src/inject.c is libhakios.dylib, src/inject_sb.c is libhakios.sb.dylib, src/inject_media.c is
 # libhakios.media.dylib).
