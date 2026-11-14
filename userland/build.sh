@@ -124,10 +124,9 @@ IOS_JOBS=${JOBS-"
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
 # BT=1: iOS's Bluetooth daemon and BlueTool, for emerald's controller (the kernel's connsys_bt=1, bsd/dev/hakios.bt.c,
-# gives bluetoothd the kernel control com.apple.uart.sk.bluetooth and the Skywalk pipe behind it). NOT FINISHED: BlueTool
-# runs a Broadcom boot script that has no chip to talk to here, and the Infinix's port answers bluetoothd's "boot" and
-# "init" from inside BlueTool instead; until that is done here, this is for seeing how far bluetoothd gets (the kernel
-# log's "bt: control connected by bluetoothd"). Named jobs pass mkjobs.py's DENY, which keeps them out otherwise.
+# gives bluetoothd the kernel control com.apple.uart.sk.bluetooth and the Skywalk pipe behind it). BlueTool would run a
+# Broadcom boot script that has no chip to talk to here; src/inject_bt.c, inside it, answers bluetoothd's scripts as
+# done instead (INJECT, below). Named jobs pass mkjobs.py's DENY, which keeps them out otherwise.
 [ -n "$BT" ] && IOS_JOBS="$IOS_JOBS com.apple.bluetoothd com.apple.BlueTool"
 # The programs (file names) started with a library of ours inside them: "LIBRARY NAME..." per line
 # (src/inject.c is libhakios.dylib, src/inject_sb.c is libhakios.sb.dylib, src/inject_media.c is
@@ -152,6 +151,9 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 [ -n "$STOREFRONT" ] && INJECT="$INJECT
 /redwood/lib/libhakios.store.dylib appstored AppStore
 /redwood/lib/libhakios.fairplay.dylib fairplayd.H2"
+# BT=1: and a library of ours inside BlueTool (src/inject_bt.c), which answers bluetoothd's scripts as done
+[ -n "$BT" ] && INJECT="$INJECT
+/redwood/lib/libhakios.bt.dylib BlueTool"
 mkdir -p obj
 
 if [ -z "$PREBUILT" ] && ! command -v ld64 >/dev/null; then PREBUILT=1; fi
@@ -256,6 +258,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# 2x (boot-arg fbscale=2), for which UIKit has no layout of its own (src/inject_screen.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.screen.dylib -lobjc \
 			-o obj/libhakios.screen.dylib src/inject_screen.c
+		# ... and inside BlueTool: bluetoothd's scripts answered, the kernel having the controller (src/inject_bt.c)
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bt.dylib -o obj/libhakios.bt.dylib src/inject_bt.c
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c
@@ -330,6 +334,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.store.dylib ] && cp obj/libhakios.store.dylib root/lib/
 	[ -f obj/libhakios.fairplay.dylib ] && cp obj/libhakios.fairplay.dylib root/lib/
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
+	[ -f obj/libhakios.bt.dylib ] && cp obj/libhakios.bt.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	[ -f obj/libhakios.screen.dylib ] && cp obj/libhakios.screen.dylib root/lib/
 	if [ -f obj/HakiosAudio ]; then
